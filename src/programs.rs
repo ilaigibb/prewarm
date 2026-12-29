@@ -362,7 +362,7 @@ impl<'a> Build<'a> {
             self.args.iter().map(String::as_str).chain(["--timings"]).map(Into::into).collect();
         loop {
             log!("building {} ({key})", self.programs.bins.join(" and "));
-            let run = cargo(self.checkout, &args)?;
+            let run = cargo(self.checkout, &args, None)?;
             let report = timings::take_report(&self.checkout.target_dir());
             let details = json!({
                 "key": key,

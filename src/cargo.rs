@@ -4,6 +4,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{BufRead, BufReader, Write},
+    path::Path,
     process::{Command, Stdio},
     thread,
     time::Instant,
@@ -16,6 +17,9 @@ use crate::{
     util::{Result, log},
     wrapper,
 };
+
+/// The variables that name the folder for temporary files, on Windows and elsewhere.
+pub const TEMP: [&str; 3] = ["TMP", "TEMP", "TMPDIR"];
 
 /// What one Cargo run did, with how many milliseconds each step took.
 #[derive(Default)]
@@ -81,8 +85,9 @@ fn parse_env(text: &str) -> impl Iterator<Item = (String, String)> {
     })
 }
 
-/// Runs Cargo in the checkout's build output, which starts from another checkout's.
-pub fn cargo(checkout: &Checkout, args: &[OsString]) -> Result<Run> {
+/// Runs Cargo in the checkout's build output, which starts from another checkout's. `temp` is where
+/// it and what it runs put temporary files.
+pub fn cargo(checkout: &Checkout, args: &[OsString], temp: Option<&Path>) -> Result<Run> {
     let mut run = Run::default();
     let mut since = Instant::now();
     let mut spent = || {
@@ -112,6 +117,9 @@ pub fn cargo(checkout: &Checkout, args: &[OsString]) -> Result<Run> {
         // shell without it.
         .env_remove("RUSTC_BOOTSTRAP")
         .stderr(Stdio::piped());
+    if let Some(temp) = temp {
+        cargo.envs(TEMP.map(|name| (name, temp)));
+    }
     if !ci() {
         if env::var_os("CARGO_BUILD_JOBS").is_none() {
             // Half the cores, so the computer stays usable.

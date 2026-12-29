@@ -69,7 +69,7 @@ fn run(args: &[OsString]) -> Result<bool> {
     };
     let checkout = Checkout::find(&env::current_dir()?)?;
     match command {
-        "cargo" => Ok(cargo::cargo(&checkout, args)?.ok),
+        "cargo" => Ok(cargo::cargo(&checkout, args, None)?.ok),
         "seed" => {
             if let Some(rust) = wrapper::rust(&checkout, None) {
                 seed::seed(&checkout, &rust)?;

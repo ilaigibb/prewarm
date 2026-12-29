@@ -22,6 +22,9 @@ pub struct Config {
     pub set: BTreeMap<String, Value>,
     /// Files and folders the build reads that are in no crate it uses.
     pub inputs: Vec<String>,
+    /// A folder that tests get for temporary files, empty at each run. The system's own can be slow,
+    /// but this one is in the repository, which a test that runs Git or Cargo there notices.
+    pub test_temp: Option<String>,
     /// A file in the main checkout that gets one line of JSON per run.
     pub timings: Option<String>,
     pub programs: Option<Programs>,
@@ -75,6 +78,7 @@ impl Default for Config {
             env_files: Vec::new(),
             set: BTreeMap::new(),
             inputs: Vec::new(),
+            test_temp: None,
             timings: None,
             programs: None,
         }

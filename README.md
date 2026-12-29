@@ -37,6 +37,8 @@ inputs = ["contracts"]
 # Variables that change what compiles, and files that may set them.
 env = ["API_URL", "MYAPP_*"]
 env-files = [".env.local"]
+# Where tests put temporary files. Useful when the system's folder is slow.
+test-temp = "target/dev/tmp"
 # One line of JSON per run, in the main checkout.
 timings = ".data/timings.jsonl"
 

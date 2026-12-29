@@ -16,6 +16,7 @@ target-dir = "target/dev"
 env = ["SAID_*"]
 env-files = [".env.local"]
 timings = ".data/timings.jsonl"
+test-temp = "target/dev/tmp"
 
 [programs]
 packages = ["app"]
@@ -162,6 +163,27 @@ fn tests_share_the_programs_crates_and_run_once_per_set_of_inputs() {
     }
     write(main.join("engine/src/part.rs"), "pub fn say() -> &'static str { \"part\" }\n");
     assert!(prewarm(&main, "test engine").0.contains("already passed"));
+}
+
+#[test]
+fn tests_get_an_empty_folder_for_temporary_files() {
+    let scratch = Scratch::new();
+    let main = configured(&scratch);
+    let temp = main.join("target/dev/tmp");
+    write(
+        main.join("engine/src/lib.rs"),
+        "#[test]\nfn uses_it() { let folder = std::env::temp_dir(); assert!(folder.ends_with(\"dev/tmp\")); std::fs::File::create_new(folder.join(\"left\")).unwrap(); }\npub fn say() -> u8 { 1 }\n",
+    );
+    write(temp.join("left"), "by a run that was killed");
+    prewarm(&main, "test engine");
+    assert!(!temp.exists());
+
+    // A pass counts wherever the files would go, however many compile at once.
+    let again = program(env!("CARGO_BIN_EXE_prewarm"), &main)
+        .args(["test", "engine"])
+        .envs([("TMP", "elsewhere"), ("TEMP", "elsewhere"), ("CARGO_BUILD_JOBS", "1")])
+        .output();
+    assert!(String::from_utf8_lossy(&again.unwrap().stderr).contains("already passed"));
 }
 
 #[test]
