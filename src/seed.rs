@@ -18,6 +18,7 @@ use crate::{
         Error, Result, lock_file, log, modified, names, parallel, plain, set_modified, within,
         without_hash,
     },
+    wrapper,
 };
 
 /// What Cargo needs to find a crate compiled.
@@ -155,7 +156,11 @@ fn start(checkout: &Checkout, rust: &str, target: &Path) -> Result<()> {
             .chain(crates.keys().cloned())
             .collect();
     let started = SystemTime::now();
-    let ours = state(&checkout.root, &inputs)?;
+    let (ours, incremental) = thread::scope(|scope| {
+        let moves = scope.spawn(|| wrapper::moves_incremental(&target.join("prewarm-probe")));
+        (state(&checkout.root, &inputs), moves.join().unwrap_or(false))
+    });
+    let ours = ours?;
     let mut sources = sources(checkout, rust, &crates, &inputs, &ours);
     sources.sort_by_key(|source| {
         (
@@ -360,10 +365,11 @@ fn copy(
     mut ours: State,
     started: SystemTime,
     seeding: &Path,
+    incremental: bool,
 ) -> Result<(usize, usize)> {
     let (copied, theirs) = thread::scope(|scope| {
         let theirs = scope.spawn(|| state(&source.root, inputs));
-        (copy_output(checkout, &source.target, seeding), theirs.join())
+        (copy_output(checkout, &source.target, seeding, incremental), theirs.join())
     });
     copied?;
     drop(lock);
@@ -478,7 +484,7 @@ fn set_time(
     }
 }
 
-fn copy_output(checkout: &Checkout, from: &Path, to: &Path) -> Result<()> {
+fn copy_output(checkout: &Checkout, from: &Path, to: &Path, incremental: bool) -> Result<()> {
     let mut copies = Vec::new();
     fs::create_dir_all(to)?;
     let configured = checkout.config.copy.iter().map(String::as_str);
@@ -490,8 +496,9 @@ fn copy_output(checkout: &Checkout, from: &Path, to: &Path) -> Result<()> {
         fs::create_dir_all(&to)?;
         copies.extend(names(&from).into_iter().map(|name| (from.join(&name), to.join(&name))));
     }
+    let sessions = if incremental { newest_sessions(&from.join(INCREMENTAL)) } else { Vec::new() };
     let incremental = from.join(INCREMENTAL);
-    for (folder, session) in newest_sessions(&incremental) {
+    for (folder, session) in sessions {
         let to = to.join(INCREMENTAL).join(&folder);
         fs::create_dir_all(&to)?;
         // rustc deletes a session without a lock file, named by all but its last part.
