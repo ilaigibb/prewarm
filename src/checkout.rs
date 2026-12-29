@@ -91,8 +91,15 @@ impl Content {
 
 pub type State = HashMap<String, Content>;
 
+/// Whether to compare every file with what Git recorded of it. It takes several times as long.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Edits {
+    Read,
+    Ignore,
+}
+
 /// The files and folders under `paths`, in submodules too, by path from the checkout.
-pub fn state(root: &Path, paths: &[String]) -> Result<State> {
+pub fn state(root: &Path, paths: &[String], edits: Edits) -> Result<State> {
     let submodules = submodules(root);
     let mut state = State::new();
     // Git refuses paths inside a submodule, so the submodule's own Git lists them.
@@ -117,7 +124,7 @@ pub fn state(root: &Path, paths: &[String]) -> Result<State> {
         ));
     }
     asks.retain(|(_, paths)| !paths.is_empty());
-    for listed in parallel(&asks, asks.len(), |(folder, paths)| list(root, folder, paths)) {
+    for listed in parallel(&asks, asks.len(), |(folder, paths)| list(root, folder, paths, edits)) {
         state.extend(listed?);
     }
     let mut folders: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -135,12 +142,15 @@ pub fn state(root: &Path, paths: &[String]) -> Result<State> {
 }
 
 /// The files under `paths` in the repository at `folder` of the checkout.
-fn list(root: &Path, folder: &str, paths: &[&str]) -> Result<Vec<(String, Content)>> {
+fn list(root: &Path, folder: &str, paths: &[&str], edits: Edits) -> Result<Vec<(String, Content)>> {
     let repository = root.join(folder);
     let ask =
         |flags: &[&str]| git(&repository, &[&["ls-files", "-z"], flags, &["--"], paths].concat());
     let changed = ["-m", "-o", "-d", "--exclude-standard"];
-    let answers = parallel(&[&changed[..], &["-s"]], 2, |flags| ask(flags));
+    let answers = parallel(&[&changed[..], &["-s"]], 2, |&flags| match edits {
+        Edits::Ignore if flags == changed => Ok(String::new()),
+        _ => ask(flags),
+    });
     let [edited, tracked] = <[_; 2]>::try_from(answers).map_err(|_| "git gave no answer")?;
     let (edited, tracked) = (edited?, tracked?);
     let edited: HashSet<_> = edited.split('\0').filter(|path| !path.is_empty()).collect();

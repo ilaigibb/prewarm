@@ -93,9 +93,9 @@ pub fn cargo(checkout: &Checkout, args: &[OsString]) -> Result<Run> {
     let target = checkout.target_dir();
     // `cargo +nightly`, which rustc takes too.
     let toolchain = args.first().and_then(|arg| arg.to_str()).filter(|arg| arg.starts_with('+'));
-    let rust = wrapper::rust(&checkout.root, toolchain);
+    let rust = wrapper::rust(checkout, toolchain);
     if let Some(rust) = &rust {
-        seed::seed(checkout, &rust.version)?;
+        seed::seed(checkout, rust)?;
     }
     for folder in &checkout.config.create {
         fs::create_dir_all(path(&checkout.root, folder))?;

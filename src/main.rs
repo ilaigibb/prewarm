@@ -71,8 +71,8 @@ fn run(args: &[OsString]) -> Result<bool> {
     match command {
         "cargo" => Ok(cargo::cargo(&checkout, args)?.ok),
         "seed" => {
-            if let Some(rust) = wrapper::rust(&checkout.root, None) {
-                seed::seed(&checkout, &rust.version)?;
+            if let Some(rust) = wrapper::rust(&checkout, None) {
+                seed::seed(&checkout, &rust)?;
             }
             Ok(true)
         }

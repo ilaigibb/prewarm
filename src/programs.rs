@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     cargo::{build_env, cargo},
-    checkout::{Checkout, Content, inside, path, state, submodules},
+    checkout::{Checkout, Content, Edits, inside, path, state, submodules},
     config::Programs,
     crates::{Crate, crates},
     download, rewrite, seed, timings,
@@ -115,7 +115,7 @@ fn contents(root: &Path, inputs: &[String]) -> Result<BTreeMap<String, String>> 
     let mut contents = BTreeMap::new();
     let mut edited: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let submodules = submodules(root);
-    for (file, content) in state(root, inputs)? {
+    for (file, content) in state(root, inputs, Edits::Read)? {
         match content {
             Content::Blob(blob) => {
                 contents.insert(file, blob);
