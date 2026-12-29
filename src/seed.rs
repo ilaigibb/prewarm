@@ -525,7 +525,7 @@ fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
     if name.starts_with(".tmp") || name.starts_with("rmeta") {
         return Ok(());
     }
-    let copied = (|| {
+    let copied: io::Result<()> = (|| {
         let about = fs::symlink_metadata(from)?;
         if about.is_dir() {
             fs::create_dir_all(to)?;
