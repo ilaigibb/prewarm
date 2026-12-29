@@ -186,16 +186,9 @@ fn start(checkout: &Checkout, rust: &Rust, target: &Path) -> Result<()> {
             .into_iter()
             .chain(crates.keys().cloned())
             .collect();
-    log!("crates known after {:.1}s", since.elapsed().unwrap_or_default().as_secs_f32());
     let state = state(&checkout.root, &inputs, Edits::Read)?;
     let new = New { checkout, crates, inputs, state, since, incremental: rust.moves_incremental };
-    log!("own state known after {:.1}s", since.elapsed().unwrap_or_default().as_secs_f32());
     let mut sources = new.sources(&rust.version);
-    log!(
-        "{} sources ranked after {:.1}s",
-        sources.len(),
-        since.elapsed().unwrap_or_default().as_secs_f32()
-    );
     let waiting = Instant::now();
     while let Some(at) = new.best(&mut sources, |_| true) {
         let source = sources.swap_remove(at);
@@ -387,10 +380,6 @@ impl New<'_> {
         drop(lock);
         let mut theirs = theirs.map_err(|_| "listing its files failed")??;
 
-        log!(
-            "files copied {:.1}s after the start",
-            self.since.elapsed().unwrap_or_default().as_secs_f32()
-        );
         let output = format!("{}/debug", checkout.config.target_dir);
         let paths = rewrite::Paths::new(&source.root, &checkout.root, &output);
         let build = seeding.join("debug/build");
@@ -414,10 +403,6 @@ impl New<'_> {
             }
         }
 
-        log!(
-            "build scripts' files rewritten after {:.1}s",
-            self.since.elapsed().unwrap_or_default().as_secs_f32()
-        );
         // Files that crates read outside every crate need the source's times too.
         let folders: HashMap<&str, &str> =
             crates.iter().map(|(folder, krate)| (krate.name.as_str(), folder.as_str())).collect();
@@ -452,10 +437,6 @@ impl New<'_> {
             .filter(|file| !ours.contains_key(file))
             .collect();
 
-        log!(
-            "what crates read is known after {:.1}s",
-            self.since.elapsed().unwrap_or_default().as_secs_f32()
-        );
         // Before the output is in its place, so no Cargo here sees it with other times.
         let mut kept = 0;
         for (file, content) in &ours {
@@ -472,7 +453,6 @@ impl New<'_> {
             kept += usize::from(self.set_time(source, file, same));
         }
 
-        log!("times set after {:.1}s", self.since.elapsed().unwrap_or_default().as_secs_f32());
         let target = checkout.target_dir();
         // Before `debug`, whose presence says the rest is there.
         for name in checkout.config.copy.iter().map(String::as_str).chain([RUSTC_INFO]) {
