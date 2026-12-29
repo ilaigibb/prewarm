@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::util::{modified, names, plain, set_modified, within};
+use crate::util::{modified, plain, set_modified, within};
 
 /// Bigger files are archives and object files, whose paths nothing reads.
 const LARGEST: u64 = 1024 * 1024;
@@ -186,10 +186,10 @@ pub fn folder(paths: &Paths, folder: &Path) -> io::Result<()> {
 
 /// Points the files Cargo recorded a crate reading outside its folder, such as the workspace's
 /// `Cargo.toml`, at `root`. Each is the longest ending of its path that is a file there. Cargo
-/// would find them missing once their checkout is deleted, and compile the crate again.
-pub fn dep_info(file: &Path, root: &Path) -> io::Result<()> {
+/// would find them missing once their checkout is deleted, and compile the crate again. `top` is what
+/// `root` holds.
+pub fn dep_info(file: &Path, root: &Path, top: &[String]) -> io::Result<()> {
     let bytes = fs::read(file)?;
-    let top = names(root);
     let here = |path: &str| -> Option<PathBuf> {
         if !Path::new(path).is_absolute() {
             return None;

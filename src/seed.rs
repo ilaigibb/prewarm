@@ -186,9 +186,16 @@ fn start(checkout: &Checkout, rust: &Rust, target: &Path) -> Result<()> {
             .into_iter()
             .chain(crates.keys().cloned())
             .collect();
+    log!("crates known after {:.1}s", since.elapsed().unwrap_or_default().as_secs_f32());
     let state = state(&checkout.root, &inputs, Edits::Read)?;
     let new = New { checkout, crates, inputs, state, since, incremental: rust.moves_incremental };
+    log!("own state known after {:.1}s", since.elapsed().unwrap_or_default().as_secs_f32());
     let mut sources = new.sources(&rust.version);
+    log!(
+        "{} sources ranked after {:.1}s",
+        sources.len(),
+        since.elapsed().unwrap_or_default().as_secs_f32()
+    );
     let waiting = Instant::now();
     while let Some(at) = new.best(&mut sources, |_| true) {
         let source = sources.swap_remove(at);
@@ -414,19 +421,23 @@ impl New<'_> {
         // Files that crates read outside every crate need the source's times too.
         let folders: HashMap<&str, &str> =
             crates.iter().map(|(folder, krate)| (krate.name.as_str(), folder.as_str())).collect();
-        let mut read = BTreeSet::new();
         let fingerprints = seeding.join("debug/.fingerprint");
-        for unit in names(&fingerprints) {
-            let Some(folder) = folders.get(without_hash(&unit)) else {
-                continue;
-            };
-            for name in names(&fingerprints.join(&unit)) {
-                if name.starts_with("dep-") {
-                    let file = fingerprints.join(&unit).join(name);
-                    rewrite::dep_info(&file, &checkout.root)?;
-                    read.extend(rewrite::read_files(&fs::read(&file)?, &checkout.root, folder));
-                }
+        let top = names(&checkout.root);
+        let units: Vec<_> = names(&fingerprints)
+            .into_iter()
+            .filter_map(|unit| Some((*folders.get(without_hash(&unit))?, fingerprints.join(&unit))))
+            .collect();
+        let mut read = BTreeSet::new();
+        for files in parallel(&units, COPIERS, |(folder, unit)| -> io::Result<_> {
+            let mut read = Vec::new();
+            for name in names(unit).iter().filter(|name| name.starts_with("dep-")) {
+                let file = unit.join(name);
+                rewrite::dep_info(&file, &checkout.root, &top)?;
+                read.extend(rewrite::read_files(&fs::read(&file)?, &checkout.root, folder));
             }
+            Ok(read)
+        }) {
+            read.extend(files?);
         }
         let outside: Vec<String> = read
             .into_iter()
