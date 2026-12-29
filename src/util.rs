@@ -119,3 +119,19 @@ pub fn without_hash(name: &str) -> &str {
         _ => name,
     }
 }
+
+/// The path without `.` and `..`, which need not exist.
+pub fn plain(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                plain.pop();
+            }
+            Component::CurDir => {}
+            part => plain.push(part),
+        }
+    }
+    plain
+}

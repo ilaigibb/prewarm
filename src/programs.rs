@@ -20,7 +20,7 @@ use crate::{
     config::Programs,
     crates::{Crate, crates},
     download, rewrite, seed, timings,
-    util::{Result, git, lock_file, log, names, set_modified, within, without_hash},
+    util::{Result, git, lock_file, log, names, set_modified, without_hash},
 };
 
 /// Older ones are deleted, but never those of the settings' branch.
@@ -337,16 +337,14 @@ impl<'a> Build<'a> {
         let mut read = seed::watched(&debug.join("build"), root, &folders);
         let fingerprints = debug.join(".fingerprint");
         for unit in names(&fingerprints) {
-            if !folders.contains_key(without_hash(&unit)) {
+            let Some(folder) = folders.get(without_hash(&unit)) else {
                 continue;
-            }
+            };
             for name in names(&fingerprints.join(&unit)) {
                 // Not what only its tests read.
                 if name.starts_with("dep-") && !name.starts_with("dep-test-") {
                     let bytes = fs::read(fingerprints.join(&unit).join(name))?;
-                    read.extend(
-                        rewrite::read_files(&bytes).iter().filter_map(|file| within(root, file)),
-                    );
+                    read.extend(rewrite::read_files(&bytes, root, folder));
                 }
             }
         }

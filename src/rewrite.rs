@@ -3,12 +3,11 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
 };
 
-use crate::util::{modified, names, set_modified, within};
+use crate::util::{modified, names, plain, set_modified, within};
 
 /// Bigger files are archives and object files, whose paths nothing reads.
 const LARGEST: u64 = 1024 * 1024;
@@ -187,9 +186,8 @@ pub fn folder(paths: &Paths, folder: &Path) -> io::Result<()> {
 
 /// Points the files Cargo recorded a crate reading outside its folder, such as the workspace's
 /// `Cargo.toml`, at `root`. Each is the longest ending of its path that is a file there. Cargo
-/// would find them missing once their checkout is deleted, and compile the crate again. Adds
-/// those files to `read`, by path from `root`.
-pub fn dep_info(file: &Path, root: &Path, read: &mut BTreeSet<String>) -> io::Result<()> {
+/// would find them missing once their checkout is deleted, and compile the crate again.
+pub fn dep_info(file: &Path, root: &Path) -> io::Result<()> {
     let bytes = fs::read(file)?;
     let top = names(root);
     let here = |path: &str| -> Option<PathBuf> {
@@ -205,33 +203,36 @@ pub fn dep_info(file: &Path, root: &Path, read: &mut BTreeSet<String>) -> io::Re
             })
             .map(|rest| root.join(rest.split(std::path::is_separator).collect::<PathBuf>()))
     };
-    let mut found = BTreeSet::new();
-    let moved = map_dep_info(&bytes, |path| {
-        let here = here(path)?;
-        found.insert(within(root, &here)?);
-        Some(here.to_string_lossy().into_owned())
-    });
-    // Cargo's format changed: the crate compiles again at worst.
-    let Some(moved) = moved else {
-        return Ok(());
-    };
-    read.extend(found);
-    if moved == bytes { Ok(()) } else { replace(file, &moved) }
+    // In another format when Cargo changed it. The crate then compiles again at worst.
+    match map_dep_info(&bytes, |_, path| Some(here(path)?.to_string_lossy().into_owned())) {
+        Some(moved) if moved != bytes => replace(file, &moved),
+        _ => Ok(()),
+    }
 }
 
-/// The files outside its folder that Cargo recorded a crate reading.
-pub fn read_files(bytes: &[u8]) -> Vec<PathBuf> {
+/// The files in the checkout that Cargo recorded the crate in `folder` reading, by path from the
+/// checkout.
+pub fn read_files(bytes: &[u8], root: &Path, folder: &str) -> Vec<String> {
     let mut files = Vec::new();
-    map_dep_info(bytes, |path| {
-        files.extend(Path::new(path).is_absolute().then(|| path.into()));
+    map_dep_info(bytes, |kind, path| {
+        // Any other relative path starts in the build output.
+        if kind == FROM_CRATE || Path::new(path).is_absolute() {
+            files.extend(within(root, &plain(&root.join(folder).join(path))));
+        }
         None
     });
     files
 }
 
+/// The kind of path that starts in the crate's folder.
+const FROM_CRATE: u8 = 0;
+
 /// Cargo's record of what a crate read: a version, the files (a kind, a path and maybe a
 /// checksum), then environment variables. `None` when it is in another format.
-fn map_dep_info(bytes: &[u8], mut moved: impl FnMut(&str) -> Option<String>) -> Option<Vec<u8>> {
+fn map_dep_info(
+    bytes: &[u8],
+    mut moved: impl FnMut(u8, &str) -> Option<String>,
+) -> Option<Vec<u8>> {
     struct Reader<'a> {
         left: &'a [u8],
         written: Vec<u8>,
@@ -257,10 +258,10 @@ fn map_dep_info(bytes: &[u8], mut moved: impl FnMut(&str) -> Option<String>) -> 
         return None;
     }
     for _ in 0..reader.keep_size()? {
-        reader.keep(1)?;
+        let kind = reader.keep(1)?[0];
         let size = u32::from_le_bytes(reader.take(4)?.try_into().ok()?);
         let path = str::from_utf8(reader.take(size as usize)?).ok()?;
-        let path = moved(path).map_or(Cow::Borrowed(path), Cow::Owned);
+        let path = moved(kind, path).map_or(Cow::Borrowed(path), Cow::Owned);
         reader.written.extend_from_slice(&u32::try_from(path.len()).ok()?.to_le_bytes());
         reader.written.extend_from_slice(path.as_bytes());
         if reader.keep(1)? != [0] {

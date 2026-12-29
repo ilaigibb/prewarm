@@ -35,6 +35,20 @@ fn a_new_checkout_compiles_only_what_it_changed() {
 fn the_first_edit_reuses_the_parts_of_a_crate_it_left_alone() {
     let scratch = Scratch::new();
     let main = repository(&scratch);
+    let say = |module: &str| {
+        format!("#[inline(never)]\npub fn say() -> String {{ format!(\"{module}\") }}\n")
+    };
+    let modules = ["part", "b", "c", "d"];
+    for module in modules {
+        write(main.join(format!("app/src/{module}.rs")), &say(module));
+    }
+    let used = modules.map(|module| format!("mod {module};\n")).concat();
+    let said = modules.map(|module| format!("{module}::say()")).join(", ");
+    write(
+        main.join("app/src/main.rs"),
+        &format!("{used}fn main() {{ println!(\"{{}}\", [{said}].concat()) }}\n"),
+    );
+    commit(&main);
     prewarm(&main, "cargo build");
     // rustc carries an object file it reuses over with its time.
     let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -59,12 +73,9 @@ fn the_first_edit_reuses_the_parts_of_a_crate_it_left_alone() {
         File::options().write(true).open(object).unwrap().set_modified(old).unwrap();
     }
     let edited = worktree(&scratch, &main, "edited");
-    write(
-        edited.join("app/src/part.rs"),
-        "#[inline(never)]\npub fn say() -> String { format!(\"new\") }\n",
-    );
+    write(edited.join("app/src/part.rs"), &say("new"));
     assert_eq!(prewarm(&edited, "cargo build").1, crates(&["app"]));
-    assert_eq!(runs(edited.join("target/debug/app")), "app new engine part");
+    assert_eq!(runs(edited.join("target/debug/app")), "newbcd");
     let reused = |object: &PathBuf| fs::metadata(object).unwrap().modified().unwrap() == old;
     assert!(objects(&edited).iter().any(reused), "rustc compiled every part again");
 }
@@ -156,7 +167,6 @@ fn main() {
     fs::create_dir_all(&cache).unwrap();
     fs::write(cache.join("requests"), root.join("engine").display().to_string()).unwrap();
     println!("cargo::rerun-if-changed=../installed/said.txt");
-    println!("cargo::rerun-if-changed={}", cache.join("requests").display());
     println!("cargo::rustc-env=SAID={}", fs::read_to_string(root.join("installed/said.txt")).unwrap());
 }
 "#,
@@ -204,29 +214,36 @@ fn until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// Copying relies on it: without this lock, a copy could hold half-written files.
+/// Copying relies on it: without this lock, a copy could hold half-written files. Versions of Cargo
+/// differ in which files they lock, and how.
 #[test]
-fn cargo_locks_its_output_whatever_it_compiles_for() {
+fn cargo_and_a_copy_keep_each_other_out_whatever_compiles() {
     let scratch = Scratch::new();
     let main = scratch.folder("main");
     write(main.join("Cargo.toml"), &manifest("waits", "[workspace]\n"));
     write(main.join("build.rs"), WAITS);
     write(main.join("src/lib.rs"), "");
+    let waiting = main.join("waiting");
     for command in ["build", "check", "test", "clippy"] {
         let _ = fs::remove_dir_all(main.join("target"));
+        fs::create_dir_all(main.join("target/debug")).unwrap();
+        let lock = File::create(main.join("target/debug/.cargo-lock")).unwrap();
+        lock.lock().unwrap();
         let mut cargo = program("cargo", &main)
             .arg(command)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        until("the build script", || main.join("waiting").exists());
-        let lock = File::open(main.join("target/debug/.cargo-lock")).unwrap();
-        let held = matches!(lock.try_lock_shared(), Err(TryLockError::WouldBlock));
-        fs::remove_file(main.join("waiting")).unwrap();
+        thread::sleep(Duration::from_secs(2));
+        assert!(!waiting.exists(), "cargo {command} compiles during a copy");
+        lock.unlock().unwrap();
+        until("the build script", || waiting.exists());
+        let held = matches!(lock.try_lock(), Err(TryLockError::WouldBlock));
+        fs::remove_file(&waiting).unwrap();
         assert!(cargo.wait().unwrap().success(), "cargo {command}");
-        assert!(held, "cargo {command} compiles without the lock");
-        lock.try_lock_shared().unwrap();
+        assert!(held, "a copy could start while cargo {command} compiles");
+        lock.try_lock().unwrap();
     }
 }
 

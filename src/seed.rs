@@ -15,7 +15,7 @@ use crate::{
     crates::{Crate, crates},
     rewrite,
     util::{
-        Error, Result, lock_file, log, modified, names, parallel, set_modified, within,
+        Error, Result, lock_file, log, modified, names, parallel, plain, set_modified, within,
         without_hash,
     },
 };
@@ -104,14 +104,17 @@ fn other_rust(target: &Path, rust: &str) -> bool {
     !info.contains(quoted.trim_matches('"'))
 }
 
-/// Cargo's lock on a build output, shared, so no Cargo writes there while it is held. The system
-/// frees Cargo's own when it ends, so it never says a dead one runs. `None` when Cargo still ran
-/// at `until`, or right away without one.
+/// Cargo's lock on a build output, so no Cargo writes there while it is held. The system frees
+/// Cargo's own when it ends, so it never says a dead one runs. `None` when Cargo still ran at
+/// `until`, or right away without one.
+///
+/// It must be exclusive: newer versions of Cargo hold this file shared, only to keep out older
+/// ones, and lock each other out with another file.
 fn hold(debug: &Path, until: Option<Instant>) -> io::Result<Option<File>> {
     let lock = lock_file(&debug.join(".cargo-lock"))?;
     let mut told = false;
     loop {
-        match lock.try_lock_shared() {
+        match lock.try_lock() {
             Ok(()) => return Ok(Some(lock)),
             Err(TryLockError::Error(error)) => return Err(error),
             Err(TryLockError::WouldBlock) => {}
@@ -131,8 +134,9 @@ fn hold(debug: &Path, until: Option<Instant>) -> io::Result<Option<File>> {
 struct Source {
     root: PathBuf,
     target: PathBuf,
-    /// Whether it compiled the programs, and so every crate they use.
-    built: bool,
+    /// Whether it compiled the programs with this Cargo configuration, and so has every crate they
+    /// use from registries too.
+    complete: bool,
     /// How many of the checkout's crates it leaves to compile.
     compiles: usize,
     /// Those with files of their own that differ, or that never compiled there.
@@ -155,7 +159,7 @@ fn start(checkout: &Checkout, rust: &str, target: &Path) -> Result<()> {
     let mut sources = sources(checkout, rust, &crates, &inputs, &ours);
     sources.sort_by_key(|source| {
         (
-            !source.built,
+            !source.complete,
             source.compiles,
             source.changed,
             source.differing,
@@ -167,8 +171,7 @@ fn start(checkout: &Checkout, rust: &str, target: &Path) -> Result<()> {
     for (at, source) in sources.iter().enumerate() {
         let next = sources[at + 1..].iter().find(|next| !next.busy);
         let wait = next.map_or(WAIT_FOR_ONLY, |next| {
-            let more = if next.built != source.built {
-                // Without the programs it lacks crates from registries too.
+            let more = if next.complete != source.complete {
                 crates.len()
             } else if next.compiles != source.compiles {
                 next.compiles - source.compiles
@@ -226,6 +229,7 @@ fn sources(
             Some((file.as_str(), owner.max_by_key(|folder| folder.len())?.as_str()))
         })
         .collect();
+    let config = cargo_config(&checkout.root);
     let rank = |root: &PathBuf| -> Option<Source> {
         let target = path(root, &checkout.config.target_dir);
         let debug = target.join("debug");
@@ -281,7 +285,7 @@ fn sources(
             }
         }
         Some(Source {
-            built: built_programs(checkout, &debug),
+            complete: built_programs(checkout, &debug) && cargo_config(root) == config,
             compiles: if everything { crates.len() } else { changed.len() },
             changed: own,
             differing,
@@ -311,6 +315,17 @@ fn compiled(debug: &Path, crates: &BTreeMap<String, Crate>) -> HashMap<String, S
         }
     }
     compiled
+}
+
+/// What Cargo is told in each folder above the checkout and in it. Cargo merges them, and flags in
+/// one, such as for the linker, make every crate another build.
+fn cargo_config(root: &Path) -> Vec<String> {
+    root.ancestors()
+        .filter_map(|folder| {
+            let read = |name| fs::read_to_string(folder.join(".cargo").join(name)).ok();
+            read("config.toml").or_else(|| read("config"))
+        })
+        .collect()
 }
 
 /// Whether the programs compiled there, or where it was copied from. Found in `deps`, which a copy
@@ -383,15 +398,14 @@ fn copy(
     let mut read = BTreeSet::new();
     let fingerprints = seeding.join("debug/.fingerprint");
     for unit in names(&fingerprints) {
-        if folders.contains_key(without_hash(&unit)) {
-            for name in names(&fingerprints.join(&unit)) {
-                if name.starts_with("dep-") {
-                    rewrite::dep_info(
-                        &fingerprints.join(&unit).join(name),
-                        &checkout.root,
-                        &mut read,
-                    )?;
-                }
+        let Some(folder) = folders.get(without_hash(&unit)) else {
+            continue;
+        };
+        for name in names(&fingerprints.join(&unit)) {
+            if name.starts_with("dep-") {
+                let file = fingerprints.join(&unit).join(name);
+                rewrite::dep_info(&file, &checkout.root)?;
+                read.extend(rewrite::read_files(&fs::read(&file)?, &checkout.root, folder));
             }
         }
     }
@@ -562,25 +576,10 @@ pub fn watched(build: &Path, root: &Path, folders: &HashMap<&str, &str>) -> BTre
                 .find_map(|start| line.strip_prefix(start)?.strip_prefix("rerun-if-changed="));
             if let Some(file) = file {
                 // From the crate's folder, or in full.
-                let file = plain(&path(root, folder).join(file));
-                watched.extend(within(root, &file).filter(|file| !file.is_empty()));
+                let file = within(root, &plain(&path(root, folder).join(file)));
+                watched.extend(file.filter(|file| !file.is_empty()));
             }
         }
     }
     watched
-}
-
-/// The path without `.` and `..`, which need not exist.
-fn plain(path: &Path) -> PathBuf {
-    let mut plain = PathBuf::new();
-    for part in path.components() {
-        match part {
-            std::path::Component::ParentDir => {
-                plain.pop();
-            }
-            std::path::Component::CurDir => {}
-            part => plain.push(part),
-        }
-    }
-    plain
 }
