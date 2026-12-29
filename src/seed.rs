@@ -1,0 +1,586 @@
+//! Starts a new build output from another checkout's, so only what differs from it compiles. On a
+//! file system that shares blocks between copies, it takes no disk space until one side changes.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::{self, File, TryLockError},
+    io,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+use crate::{
+    checkout::{Checkout, Content, State, inside, path, state},
+    crates::{Crate, crates},
+    rewrite,
+    util::{
+        Error, Result, lock_file, log, modified, names, parallel, set_modified, within,
+        without_hash,
+    },
+};
+
+/// What Cargo needs to find a crate compiled.
+const CARGO_FOLDERS: [&str; 3] = ["debug/deps", "debug/build", "debug/.fingerprint"];
+/// rustc's data for compiling part of a crate again, which `wrapper` makes work in any folder.
+const INCREMENTAL: &str = "debug/incremental";
+/// A crate has data per way it compiles: built, checked or under Clippy, with or without its
+/// tests. Other features and lockfiles leave more behind, which nothing removes.
+const INCREMENTAL_KINDS: usize = 6;
+/// Cargo's answers from rustc, among them which version compiled the output.
+const RUSTC_INFO: &str = ".rustc_info.json";
+/// Copies mostly wait for the disk.
+const COPIERS: usize = 16;
+/// Each lists a checkout with two `git` processes per repository in it.
+const LISTERS: usize = 6;
+/// How long to wait for a closer checkout that is compiling: about what each crate that the next
+/// one leaves would take. With no other to copy, about what every crate would.
+const WAIT_PER_CRATE: Duration = Duration::from_secs(10);
+const WAIT_FOR_ONLY: Duration = Duration::from_secs(45 * 60);
+
+/// Makes sure the checkout has a build output, compiled by this version of Rust.
+pub fn seed(checkout: &Checkout, rust: &str) -> Result<()> {
+    let target = checkout.target_dir();
+    let debug = target.join("debug");
+    if debug.exists() && !other_rust(&target, rust) {
+        return Ok(());
+    }
+    fs::create_dir_all(&target)?;
+    // One process at a time starts an output. The others then find it started.
+    let lock = lock_file(&target.join("prewarm.lock"))?;
+    if let Err(TryLockError::WouldBlock) = lock.try_lock() {
+        log!("waiting for another prewarm, which is starting {}", debug.display());
+        lock.lock()?;
+    }
+    if debug.exists() && other_rust(&target, rust) {
+        drop_output(&target)?;
+    }
+    if debug.exists() {
+        return Ok(());
+    }
+    if let Err(error) = start(checkout, rust, &target) {
+        log!("every crate compiles, as no other build could be copied: {error}");
+    }
+    fs::create_dir_all(&debug)?;
+    Ok(())
+}
+
+/// Moves away an output that another version of Rust compiled. Cargo would compile every crate
+/// again in it, where a copy may have them.
+fn drop_output(target: &Path) -> Result<()> {
+    let debug = target.join("debug");
+    if hold(&debug, None)?.is_none() {
+        return Ok(());
+    }
+    let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+    if let Err(error) = fs::rename(&debug, target.join(format!("{DROPPED}{}", at.as_nanos()))) {
+        log!(
+            "every crate compiles: another Rust compiled {}, which is in use: {error}",
+            debug.display()
+        );
+        return Ok(());
+    }
+    let _ = fs::remove_file(target.join(RUSTC_INFO));
+    log!("starting the build output again, as another version of Rust compiled it");
+    Ok(())
+}
+
+const DROPPED: &str = "prewarm-dropped-";
+
+/// Deletes outputs moved away earlier. It takes a while, so it runs beside Cargo.
+pub fn delete_dropped(target: &Path) {
+    for name in names(target).iter().filter(|name| name.starts_with(DROPPED)) {
+        // A file still open stays for the next run.
+        let _ = fs::remove_dir_all(target.join(name));
+    }
+}
+
+/// Whether Cargo last used another version of Rust there. False when it did not say.
+fn other_rust(target: &Path, rust: &str) -> bool {
+    let Ok(info) = fs::read_to_string(target.join(RUSTC_INFO)) else {
+        return false;
+    };
+    let quoted = serde_json::to_string(rust).unwrap_or_default();
+    !info.contains(quoted.trim_matches('"'))
+}
+
+/// Cargo's lock on a build output, shared, so no Cargo writes there while it is held. The system
+/// frees Cargo's own when it ends, so it never says a dead one runs. `None` when Cargo still ran
+/// at `until`, or right away without one.
+fn hold(debug: &Path, until: Option<Instant>) -> io::Result<Option<File>> {
+    let lock = lock_file(&debug.join(".cargo-lock"))?;
+    let mut told = false;
+    loop {
+        match lock.try_lock_shared() {
+            Ok(()) => return Ok(Some(lock)),
+            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if until.is_none_or(|until| Instant::now() >= until) {
+            return Ok(None);
+        }
+        if !told {
+            log!("waiting for Cargo in {}, the closest build to copy", debug.display());
+            told = true;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A checkout with a build output to copy.
+struct Source {
+    root: PathBuf,
+    target: PathBuf,
+    /// Whether it compiled the programs, and so every crate they use.
+    built: bool,
+    /// How many of the checkout's crates it leaves to compile.
+    compiles: usize,
+    /// Those with files of their own that differ, or that never compiled there.
+    changed: usize,
+    differing: usize,
+    busy: bool,
+    ran: Option<SystemTime>,
+}
+
+fn start(checkout: &Checkout, rust: &str, target: &Path) -> Result<()> {
+    let crates = crates(&checkout.root)?;
+    let inputs: Vec<String> =
+        ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "clippy.toml", ".cargo"]
+            .map(String::from)
+            .into_iter()
+            .chain(crates.keys().cloned())
+            .collect();
+    let started = SystemTime::now();
+    let ours = state(&checkout.root, &inputs)?;
+    let mut sources = sources(checkout, rust, &crates, &inputs, &ours);
+    sources.sort_by_key(|source| {
+        (
+            !source.built,
+            source.compiles,
+            source.changed,
+            source.differing,
+            source.busy,
+            std::cmp::Reverse(source.ran),
+        )
+    });
+    let waiting = Instant::now();
+    for (at, source) in sources.iter().enumerate() {
+        let next = sources[at + 1..].iter().find(|next| !next.busy);
+        let wait = next.map_or(WAIT_FOR_ONLY, |next| {
+            let more = if next.built != source.built {
+                // Without the programs it lacks crates from registries too.
+                crates.len()
+            } else if next.compiles != source.compiles {
+                next.compiles - source.compiles
+            } else {
+                next.changed - source.changed
+            };
+            WAIT_PER_CRATE * u32::try_from(more).unwrap_or(u32::MAX)
+        });
+        let copied = Instant::now();
+        let seeding = target.join("prewarm-seeding");
+        // Left by a process that was killed. Only one runs this at a time.
+        let _ = fs::remove_dir_all(&seeding);
+        let kept = hold(&source.target.join("debug"), Some(waiting + wait))
+            .map_err(Error::from)
+            .and_then(|lock| match lock {
+                Some(lock) => {
+                    copy(checkout, source, lock, &crates, &inputs, ours.clone(), started, &seeding)
+                }
+                None => Err("Cargo is still running there".into()),
+            });
+        if kept.is_err() {
+            let _ = fs::remove_dir_all(&seeding);
+        }
+        match kept {
+            Ok((kept, all)) => {
+                log!(
+                    "started this build from {} in {:.1}s: {} to compile, {kept} of {all} files the same",
+                    source.root.display(),
+                    copied.elapsed().as_secs_f32(),
+                    match source.compiles {
+                        1 => "1 crate".into(),
+                        count => format!("{count} crates"),
+                    },
+                );
+                return Ok(());
+            }
+            Err(error) => log!("did not copy {}: {error}", source.root.display()),
+        }
+    }
+    Err("there is none".into())
+}
+
+fn sources(
+    checkout: &Checkout,
+    rust: &str,
+    crates: &BTreeMap<String, Crate>,
+    inputs: &[String],
+    ours: &State,
+) -> Vec<Source> {
+    // The crate each file is in, the innermost when one is inside another.
+    let owners: HashMap<&str, &str> = ours
+        .keys()
+        .filter_map(|file| {
+            let owner = crates.keys().rev().filter(|folder| inside(folder, file));
+            Some((file.as_str(), owner.max_by_key(|folder| folder.len())?.as_str()))
+        })
+        .collect();
+    let rank = |root: &PathBuf| -> Option<Source> {
+        let target = path(root, &checkout.config.target_dir);
+        let debug = target.join("debug");
+        if *root == checkout.root
+            || !debug.join(".fingerprint").exists()
+            || other_rust(&target, rust)
+        {
+            return None;
+        }
+        let compiled = compiled(&debug, crates);
+        let theirs = state(root, inputs).ok()?;
+        let mut changed: BTreeSet<&str> = crates
+            .iter()
+            .filter(|(_, krate)| !compiled.contains_key(krate.name.as_str()))
+            .map(|(folder, _)| folder.as_str())
+            .collect();
+        let (mut differing, mut everything) = (0, false);
+        for (file, content) in ours {
+            let owner = owners.get(file.as_str()).copied();
+            let compiled = owner.and_then(|owner| compiled.get(crates[owner].name.as_str()));
+            // The same now, but was it when it compiled? A folder's time says nothing: it changes
+            // with files outside Git too.
+            let after = || match (content, compiled) {
+                (Content::Blob(_), Some(&compiled)) => {
+                    modified(&path(root, file)).is_ok_and(|at| at <= compiled)
+                }
+                _ => true,
+            };
+            if content.same(theirs.get(file)) && after() {
+                continue;
+            }
+            differing += 1;
+            match owner {
+                Some(owner) => {
+                    changed.insert(owner);
+                }
+                // It changes what Clippy says, never what compiles.
+                None => everything |= file != "clippy.toml",
+            }
+        }
+        let own = changed.len();
+        // Every crate that uses a changed one compiles too.
+        loop {
+            let before = changed.len();
+            for (folder, krate) in crates {
+                let mut uses = krate.uses.iter().chain(&krate.dev_uses);
+                if uses.any(|used| changed.contains(used.as_str())) {
+                    changed.insert(folder);
+                }
+            }
+            if changed.len() == before {
+                break;
+            }
+        }
+        Some(Source {
+            built: built_programs(checkout, &debug),
+            compiles: if everything { crates.len() } else { changed.len() },
+            changed: own,
+            differing,
+            busy: matches!(hold(&debug, None), Ok(None)),
+            ran: compiled.values().max().copied(),
+            root: root.clone(),
+            target,
+        })
+    };
+    parallel(&checkout.all, LISTERS, rank).into_iter().flatten().collect()
+}
+
+/// When each crate last compiled in a build output, by name.
+fn compiled(debug: &Path, crates: &BTreeMap<String, Crate>) -> HashMap<String, SystemTime> {
+    let ours: HashSet<&str> = crates.values().map(|krate| krate.name.as_str()).collect();
+    let fingerprints = debug.join(".fingerprint");
+    let mut compiled = HashMap::new();
+    for unit in names(&fingerprints) {
+        let name = without_hash(&unit);
+        if !ours.contains(name) {
+            continue;
+        }
+        // Cargo writes it as it starts to compile, and compares the sources with that moment.
+        if let Ok(at) = modified(&fingerprints.join(&unit).join("invoked.timestamp")) {
+            let latest = compiled.entry(name.to_owned()).or_insert(at);
+            *latest = at.max(*latest);
+        }
+    }
+    compiled
+}
+
+/// Whether the programs compiled there, or where it was copied from. Found in `deps`, which a copy
+/// brings: a checkout that then only ran tests still has every crate they use.
+fn built_programs(checkout: &Checkout, debug: &Path) -> bool {
+    let Some(programs) = &checkout.config.programs else {
+        return true;
+    };
+    let deps = names(&debug.join("deps"));
+    programs.bins.iter().all(|bin| {
+        let name = bin.replace('-', "_");
+        deps.iter().any(|file| {
+            if cfg!(windows) {
+                // With a hash it is the program's tests.
+                file.strip_suffix(".exe") == Some(&name)
+            } else {
+                *file != name && without_hash(file) == name
+            }
+        })
+    })
+}
+
+/// Copies a source, and makes it this checkout's. Returns how many files Cargo will find as they
+/// were when the source compiled them, and how many there are.
+#[expect(clippy::too_many_arguments, reason = "one step of `start`, split off to read easier")]
+fn copy(
+    checkout: &Checkout,
+    source: &Source,
+    lock: File,
+    crates: &BTreeMap<String, Crate>,
+    inputs: &[String],
+    mut ours: State,
+    started: SystemTime,
+    seeding: &Path,
+) -> Result<(usize, usize)> {
+    let (copied, theirs) = thread::scope(|scope| {
+        let theirs = scope.spawn(|| state(&source.root, inputs));
+        (copy_output(checkout, &source.target, seeding), theirs.join())
+    });
+    copied?;
+    drop(lock);
+    let mut theirs = theirs.map_err(|_| "listing its files failed")??;
+
+    let output = format!("{}/debug", checkout.config.target_dir);
+    let paths = rewrite::Paths::new(&source.root, &checkout.root, &output);
+    let build = seeding.join("debug/build");
+    let names_in_build = names(&build);
+    parallel(&names_in_build, COPIERS, |unit| -> io::Result<()> {
+        for name in ["output", "root-output"] {
+            let file = build.join(unit).join(name);
+            if file.exists() {
+                rewrite::file(&paths, &file)?;
+            }
+        }
+        let out = build.join(unit).join("out");
+        if out.exists() { rewrite::folder(&paths, &out) } else { Ok(()) }
+    })
+    .into_iter()
+    .collect::<io::Result<()>>()?;
+    for name in &checkout.config.copy {
+        let folder = seeding.join(name);
+        if folder.exists() {
+            rewrite::folder(&paths, &folder)?;
+        }
+    }
+
+    // Files that crates read outside every crate need the source's times too.
+    let folders: HashMap<&str, &str> =
+        crates.iter().map(|(folder, krate)| (krate.name.as_str(), folder.as_str())).collect();
+    let mut read = BTreeSet::new();
+    let fingerprints = seeding.join("debug/.fingerprint");
+    for unit in names(&fingerprints) {
+        if folders.contains_key(without_hash(&unit)) {
+            for name in names(&fingerprints.join(&unit)) {
+                if name.starts_with("dep-") {
+                    rewrite::dep_info(
+                        &fingerprints.join(&unit).join(name),
+                        &checkout.root,
+                        &mut read,
+                    )?;
+                }
+            }
+        }
+    }
+    let outside: Vec<String> = read
+        .into_iter()
+        .filter(|file| !ours.contains_key(file) || !theirs.contains_key(file))
+        .collect();
+    if !outside.is_empty() {
+        ours.extend(state(&checkout.root, &outside)?);
+        theirs.extend(state(&source.root, &outside)?);
+    }
+    let watched: Vec<String> = watched(&build, &checkout.root, &folders)
+        .into_iter()
+        .filter(|file| !ours.contains_key(file))
+        .collect();
+
+    // Before the output is in its place, so no Cargo here sees it with other times.
+    let mut kept = 0;
+    for (file, content) in &ours {
+        let same = content.same(theirs.get(file));
+        kept += usize::from(set_time(checkout, source, file, same, started));
+    }
+    for file in &watched {
+        // Not all in Git, such as what an install wrote.
+        let read = |root: &Path| fs::read(path(root, file));
+        let Ok(here) = read(&checkout.root) else {
+            continue;
+        };
+        let same = read(&source.root).is_ok_and(|there| there == here);
+        kept += usize::from(set_time(checkout, source, file, same, started));
+    }
+
+    let target = checkout.target_dir();
+    // Before `debug`, whose presence says the rest is there.
+    for name in checkout.config.copy.iter().map(String::as_str).chain([RUSTC_INFO]) {
+        let (from, to) = (seeding.join(name), target.join(name));
+        if from.is_dir() {
+            let _ = fs::remove_dir_all(&to);
+        }
+        if from.exists() {
+            fs::rename(&from, &to)?;
+        }
+    }
+    fs::rename(seeding.join("debug"), target.join("debug"))?;
+    let _ = fs::remove_dir_all(seeding);
+    Ok((kept, ours.len() + watched.len()))
+}
+
+/// Cargo compiles a crate when a file it read is newer than its build, and the copy is as old as
+/// the source. So a file that is the same there gets its time from there. Any other, or one written
+/// since `started`, gets the time now: it may be older than the source's build. True when it kept
+/// the source's.
+fn set_time(
+    checkout: &Checkout,
+    source: &Source,
+    file: &str,
+    same: bool,
+    started: SystemTime,
+) -> bool {
+    let here = path(&checkout.root, file);
+    let there = modified(&path(&source.root, file));
+    let edited = modified(&here).map_or(true, |at| at > started);
+    match there {
+        Ok(at) if same && !edited => set_modified(&here, at).is_ok(),
+        // Removed meanwhile, here or there. Cargo then finds it missing or new.
+        _ => {
+            let _ = set_modified(&here, SystemTime::now());
+            false
+        }
+    }
+}
+
+fn copy_output(checkout: &Checkout, from: &Path, to: &Path) -> Result<()> {
+    let mut copies = Vec::new();
+    fs::create_dir_all(to)?;
+    let configured = checkout.config.copy.iter().map(String::as_str);
+    for folder in CARGO_FOLDERS.into_iter().chain(configured) {
+        let (from, to) = (from.join(folder), to.join(folder));
+        if !from.exists() {
+            continue;
+        }
+        fs::create_dir_all(&to)?;
+        copies.extend(names(&from).into_iter().map(|name| (from.join(&name), to.join(&name))));
+    }
+    let incremental = from.join(INCREMENTAL);
+    for (folder, session) in newest_sessions(&incremental) {
+        let to = to.join(INCREMENTAL).join(&folder);
+        fs::create_dir_all(&to)?;
+        // rustc deletes a session without a lock file, named by all but its last part.
+        if let Some((lock, _)) = session.rsplit_once('-') {
+            fs::write(to.join(format!("{lock}.lock")), "")?;
+        }
+        copies.push((incremental.join(&folder).join(&session), to.join(session)));
+    }
+    copies.push((from.join(RUSTC_INFO), to.join(RUSTC_INFO)));
+    parallel(&copies, COPIERS, |(from, to)| copy_entry(from, to))
+        .into_iter()
+        .collect::<io::Result<()>>()?;
+    Ok(())
+}
+
+/// The last compile rustc finished in each folder (`<crate>-<hash>`), for each crate's newest.
+fn newest_sessions(incremental: &Path) -> Vec<(String, String)> {
+    let mut sessions: Vec<_> = names(incremental)
+        .into_iter()
+        .filter_map(|folder| {
+            // `s-<when, in base 36>-<random>-<hash, or "working" until it is done>`
+            let done = |name: &String| {
+                let parts: Vec<_> = name.split('-').collect();
+                matches!(parts[..], ["s", _, _, end] if end != "working")
+            };
+            let session = names(&incremental.join(&folder)).into_iter().rfind(done)?;
+            Some((folder, session))
+        })
+        .collect();
+    sessions.sort_by(|(_, left), (_, right)| right.cmp(left));
+    let mut taken: HashMap<String, usize> = HashMap::new();
+    sessions.retain(|(folder, _)| {
+        let name = folder.rsplit_once('-').map_or(folder.as_str(), |(name, _)| name);
+        let count = taken.entry(name.to_owned()).or_default();
+        *count += 1;
+        *count <= INCREMENTAL_KINDS
+    });
+    sessions
+}
+
+/// Copies a file or folder with its times.
+fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
+    let name = from.file_name().unwrap_or_default().to_string_lossy();
+    // What a compiler that was killed left behind.
+    if name.starts_with(".tmp") || name.starts_with("rmeta") {
+        return Ok(());
+    }
+    let copied = (|| {
+        let about = fs::symlink_metadata(from)?;
+        if about.is_dir() {
+            fs::create_dir_all(to)?;
+            for name in names(from) {
+                copy_entry(&from.join(&name), &to.join(&name))?;
+            }
+        } else if about.is_file() {
+            fs::copy(from, to)?;
+            // Windows copies the times.
+            if !cfg!(windows) {
+                set_modified(to, about.modified()?)?;
+            }
+        }
+        Ok(())
+    })();
+    match copied {
+        // Something other than Cargo removed it meanwhile.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        copied => copied,
+    }
+}
+
+/// The files that the crates' build scripts told Cargo to watch, by path from the checkout.
+pub fn watched(build: &Path, root: &Path, folders: &HashMap<&str, &str>) -> BTreeSet<String> {
+    let mut watched = BTreeSet::new();
+    for unit in names(build) {
+        let Some(folder) = folders.get(without_hash(&unit)) else {
+            continue;
+        };
+        let output = fs::read_to_string(build.join(&unit).join("output")).unwrap_or_default();
+        for line in output.lines() {
+            let file = ["cargo:", "cargo::"]
+                .iter()
+                .find_map(|start| line.strip_prefix(start)?.strip_prefix("rerun-if-changed="));
+            if let Some(file) = file {
+                // From the crate's folder, or in full.
+                let file = plain(&path(root, folder).join(file));
+                watched.extend(within(root, &file).filter(|file| !file.is_empty()));
+            }
+        }
+    }
+    watched
+}
+
+/// The path without `.` and `..`, which need not exist.
+fn plain(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                plain.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => plain.push(part),
+        }
+    }
+    plain
+}

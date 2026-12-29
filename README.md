@@ -1,0 +1,57 @@
+# prewarm
+
+A new Git worktree has no build output, so its first `cargo build` compiles everything. prewarm starts it from a copy of another worktree's output, so only what differs compiles.
+
+```sh
+cargo install --git https://github.com/ilaigibb/prewarm
+prewarm cargo test
+```
+
+On a file system that shares blocks between copies (ReFS Dev Drive, Btrfs, XFS), the copy takes no disk space until one side changes.
+
+## What it does
+
+1. It lists the repository's other worktrees. In a submodule, it lists the parent's.
+2. It picks the one that leaves the fewest crates to compile. When that one is compiling, it waits as long as the difference is worth.
+3. It copies the output while holding Cargo's own lock, so it never copies a half-written file.
+4. It gives each file that is the same in both worktrees the same time, and points recorded paths at the new worktree. Cargo then finds those crates compiled.
+5. It runs `rustc` through itself, so that incremental data works in any folder.
+
+## Commands
+
+`prewarm help` lists them. `prewarm cargo <args...>` works in any repository. `build`, `test` and `check` also share crates with your programs, which needs settings.
+
+## Settings
+
+`prewarm.toml`, at the top of the repository. Everything is optional.
+
+```toml
+# Where Cargo builds, in each checkout. The default is "target".
+target-dir = "target/dev"
+# Folders in it to copy besides Cargo's own, such as a code generator's cache.
+copy = ["generated"]
+# Folders that must exist before Cargo runs.
+create = ["web/dist"]
+# Files and folders the programs read that are in no crate they use.
+inputs = ["contracts"]
+# Variables that change what compiles, and files that may set them.
+env = ["API_URL", "MYAPP_*"]
+env-files = [".env.local"]
+# One line of JSON per run, in the main checkout.
+timings = ".data/timings.jsonl"
+
+# Variables Cargo gets unless the environment has them.
+[set]
+SQLX_OFFLINE = "true"
+TAURI_CONFIG = { file = "tauri.dev.json" }
+
+# What `prewarm build` makes: once per distinct set of inputs, shared by every checkout.
+[programs]
+packages = ["app", "server"]
+args = ["--no-default-features"]
+bins = ["app", "server"]
+# A workflow that uploads them, so `build` can download instead of compile.
+workflow = ".github/workflows/programs.yml"
+```
+
+`prewarm build` warns when the programs read a file that `inputs` misses.

@@ -1,0 +1,272 @@
+//! Real Cargo runs on small crates: what compiles in a new checkout, and what its programs then say.
+
+mod common;
+
+use std::{
+    fs::{self, File, TryLockError},
+    path::{Path, PathBuf},
+    process::Stdio,
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+use common::*;
+
+#[test]
+fn a_new_checkout_compiles_only_what_it_changed() {
+    let scratch = Scratch::new();
+    let main = repository(&scratch);
+    assert_eq!(prewarm(&main, "cargo build").1, crates(&["engine", "app", "other"]));
+    let same = worktree(&scratch, &main, "same");
+    assert_eq!(prewarm(&same, "cargo build").1, crates(&[]));
+    assert_eq!(runs(same.join("target/debug/app")), "app part engine part");
+
+    let edited = worktree(&scratch, &main, "edited");
+    write(edited.join("engine/src/part.rs"), "pub fn say() -> &'static str { \"new\" }\n");
+    assert_eq!(prewarm(&edited, "cargo build").1, crates(&["engine", "app"]));
+    assert_eq!(runs(edited.join("target/debug/app")), "app part engine new");
+    // The checkout it came from still has its own.
+    assert_eq!(prewarm(&main, "cargo build").1, crates(&[]));
+    assert_eq!(runs(main.join("target/debug/app")), "app part engine part");
+}
+
+/// Nothing else fails when a new version of Rust stops reusing the data: builds only get slow.
+#[test]
+fn the_first_edit_reuses_the_parts_of_a_crate_it_left_alone() {
+    let scratch = Scratch::new();
+    let main = repository(&scratch);
+    prewarm(&main, "cargo build");
+    // rustc carries an object file it reuses over with its time.
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let objects = |checkout: &Path| -> Vec<PathBuf> {
+        let folders = fs::read_dir(checkout.join("target/debug/incremental")).unwrap();
+        let app = folders
+            .map(|folder| folder.unwrap().path())
+            .filter(|folder| folder.file_name().unwrap().to_string_lossy().starts_with("app-"));
+        let mut sessions: Vec<_> = app
+            .flat_map(|folder| fs::read_dir(folder).unwrap())
+            .map(|session| session.unwrap().path())
+            .filter(|session| session.is_dir())
+            .collect();
+        sessions.sort();
+        fs::read_dir(sessions.pop().unwrap())
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .filter(|file| file.extension().is_some_and(|extension| extension == "o"))
+            .collect()
+    };
+    for object in objects(&main) {
+        File::options().write(true).open(object).unwrap().set_modified(old).unwrap();
+    }
+    let edited = worktree(&scratch, &main, "edited");
+    write(
+        edited.join("app/src/part.rs"),
+        "#[inline(never)]\npub fn say() -> String { format!(\"new\") }\n",
+    );
+    assert_eq!(prewarm(&edited, "cargo build").1, crates(&["app"]));
+    assert_eq!(runs(edited.join("target/debug/app")), "app new engine part");
+    let reused = |object: &PathBuf| fs::metadata(object).unwrap().modified().unwrap() == old;
+    assert!(objects(&edited).iter().any(reused), "rustc compiled every part again");
+}
+
+#[test]
+fn it_starts_from_the_checkout_that_leaves_the_fewest_crates() {
+    let scratch = Scratch::new();
+    let main = repository(&scratch);
+    // Only the app differs, in more files, and it built before the others.
+    let near = worktree(&scratch, &main, "near");
+    write(
+        near.join("app/src/main.rs"),
+        "mod part;\nfn main() { println!(\"near {} {}\", part::say(), engine::say()) }\n",
+    );
+    write(near.join("app/src/part.rs"), "pub fn say() -> String { String::new() }\n");
+    prewarm(&near, "cargo build");
+    let far = worktree(&scratch, &main, "far");
+    write(far.join("engine/src/part.rs"), "pub fn say() -> &'static str { \"far\" }\n");
+    prewarm(&far, "cargo build");
+    // Nothing differs, but it compiled one crate only.
+    prewarm(&main, "cargo build -p other");
+    fs::remove_dir_all(main.join("target")).unwrap();
+    assert!(
+        program("cargo", &main)
+            .args(["build", "-p", "other"])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let new = worktree(&scratch, &main, "new");
+    let (said, compiled) = prewarm(&new, "cargo build");
+    assert!(said.contains(&format!("started this build from {}", near.display())), "{said}");
+    assert_eq!(compiled, crates(&["app"]));
+    assert_eq!(runs(new.join("target/debug/app")), "app part engine part");
+}
+
+/// A submodule has its own copy in each checkout of the parent, which its own Git does not list.
+#[test]
+fn a_submodule_starts_from_the_parents_other_checkouts() {
+    let scratch = Scratch::new();
+    let library = repository(&scratch);
+    let parent = scratch.folder("parent");
+    write(
+        parent.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"user\"]\nexclude = [\"library\"]\nresolver = \"3\"\n",
+    );
+    write(
+        parent.join("user/Cargo.toml"),
+        &manifest("user", "[dependencies]\nengine = { path = \"../library/engine\" }\n"),
+    );
+    write(parent.join("user/src/main.rs"), "fn main() { println!(\"user {}\", engine::say()) }\n");
+    write(parent.join(".gitignore"), "target\n");
+    git(&parent, "init -q -b main");
+    git(&parent, &format!("submodule add -q {} library", library.display()));
+    commit(&parent);
+    prewarm(&parent.join("library"), "cargo build");
+    prewarm(&parent, "cargo build");
+
+    let other = worktree(&scratch, &parent, "other");
+    git(&other, "submodule update -q --init");
+    assert_eq!(prewarm(&other.join("library"), "cargo build").1, crates(&[]));
+    // The parent compiles the submodule's crate in its own build output.
+    write(other.join("library/engine/src/part.rs"), "pub fn say() -> &'static str { \"new\" }\n");
+    assert_eq!(prewarm(&other, "cargo build").1, crates(&["engine", "user"]));
+    assert_eq!(runs(other.join("target/debug/user")), "user engine new");
+    let same = worktree(&scratch, &parent, "same");
+    git(&same, "submodule update -q --init");
+    assert_eq!(prewarm(&same, "cargo build").1, crates(&[]));
+    assert_eq!(runs(same.join("target/debug/user")), "user engine part");
+}
+
+/// A build script that writes what it read of a file outside its crate, which an install made in
+/// each checkout, into a folder of its own in the build output.
+#[test]
+fn a_build_script_runs_again_only_when_a_file_it_watches_differs() {
+    let scratch = Scratch::new();
+    let main = repository(&scratch);
+    write(main.join("prewarm.toml"), "target-dir = \"target/dev\"\ncopy = [\"cache\"]\n");
+    write(main.join(".gitignore"), "target\ninstalled\n");
+    write(
+        main.join("engine/build.rs"),
+        r#"
+use std::{env, fs, path::PathBuf};
+fn main() {
+    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).parent().unwrap().to_path_buf();
+    let cache = root.join("target/dev/cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("requests"), root.join("engine").display().to_string()).unwrap();
+    println!("cargo::rerun-if-changed=../installed/said.txt");
+    println!("cargo::rerun-if-changed={}", cache.join("requests").display());
+    println!("cargo::rustc-env=SAID={}", fs::read_to_string(root.join("installed/said.txt")).unwrap());
+}
+"#,
+    );
+    write(main.join("engine/src/part.rs"), "pub fn say() -> &'static str { env!(\"SAID\") }\n");
+    commit(&main);
+    write(main.join("installed/said.txt"), "one");
+    prewarm(&main, "cargo build");
+
+    let same = worktree(&scratch, &main, "same");
+    write(same.join("installed/said.txt"), "one");
+    assert_eq!(prewarm(&same, "cargo build").1, crates(&[]));
+    let requests = fs::read_to_string(same.join("target/dev/cache/requests")).unwrap();
+    assert!(requests.starts_with(&*same.to_string_lossy()), "{requests}");
+    let differs = worktree(&scratch, &main, "differs");
+    write(differs.join("installed/said.txt"), "two");
+    // Written before the source compiled, so its time alone would say nothing changed.
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    File::options()
+        .write(true)
+        .open(differs.join("installed/said.txt"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert_eq!(prewarm(&differs, "cargo build").1, crates(&["engine", "app"]));
+    assert_eq!(runs(differs.join("target/dev/debug/app")), "app part engine two");
+}
+
+/// A build script that waits, so a test decides how long Cargo runs.
+const WAITS: &str = r#"
+fn main() {
+    let waiting = std::path::Path::new("waiting");
+    std::fs::write(waiting, "").unwrap();
+    while waiting.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+"#;
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(120), "still waiting for {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Copying relies on it: without this lock, a copy could hold half-written files.
+#[test]
+fn cargo_locks_its_output_whatever_it_compiles_for() {
+    let scratch = Scratch::new();
+    let main = scratch.folder("main");
+    write(main.join("Cargo.toml"), &manifest("waits", "[workspace]\n"));
+    write(main.join("build.rs"), WAITS);
+    write(main.join("src/lib.rs"), "");
+    for command in ["build", "check", "test", "clippy"] {
+        let _ = fs::remove_dir_all(main.join("target"));
+        let mut cargo = program("cargo", &main)
+            .arg(command)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        until("the build script", || main.join("waiting").exists());
+        let lock = File::open(main.join("target/debug/.cargo-lock")).unwrap();
+        let held = matches!(lock.try_lock_shared(), Err(TryLockError::WouldBlock));
+        fs::remove_file(main.join("waiting")).unwrap();
+        assert!(cargo.wait().unwrap().success(), "cargo {command}");
+        assert!(held, "cargo {command} compiles without the lock");
+        lock.try_lock_shared().unwrap();
+    }
+}
+
+#[test]
+fn it_waits_for_the_closest_checkout_to_finish_compiling() {
+    let scratch = Scratch::new();
+    let main = repository(&scratch);
+    write(main.join("engine/build.rs"), WAITS);
+    write(main.join(".gitignore"), "target\nwaiting\n");
+    commit(&main);
+    let new = worktree(&scratch, &main, "new");
+    let waiting = main.join("engine/waiting");
+    let mut cargo = program("cargo", &main).arg("build").stderr(Stdio::null()).spawn().unwrap();
+    until("the build script", || waiting.exists());
+    let seeding = thread::spawn({
+        let new = new.clone();
+        move || prewarm(&new, "seed").0
+    });
+    thread::sleep(Duration::from_secs(1));
+    assert!(!seeding.is_finished() && !new.join("target/debug").exists());
+    fs::remove_file(waiting).unwrap();
+    assert!(cargo.wait().unwrap().success());
+    let said = seeding.join().unwrap();
+    assert!(said.contains("waiting for Cargo"), "{said}");
+    assert_eq!(prewarm(&new, "cargo build").1, crates(&[]));
+}
+
+#[test]
+fn an_output_of_another_rust_version_starts_again_from_one_of_this_version() {
+    let scratch = Scratch::new();
+    let main = repository(&scratch);
+    prewarm(&main, "cargo build");
+    let new = worktree(&scratch, &main, "new");
+    prewarm(&new, "cargo build");
+    write(new.join("target/debug/old"), "");
+    let info = new.join("target/.rustc_info.json");
+    let said = fs::read_to_string(&info).unwrap();
+    assert_eq!(prewarm(&new, "cargo build").1, crates(&[]));
+    assert!(new.join("target/debug/old").exists());
+    write(info, &said.replace("release: 1.", "release: 0."));
+    assert_eq!(prewarm(&new, "cargo build").1, crates(&[]));
+    assert!(!new.join("target/debug/old").exists());
+}

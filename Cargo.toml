@@ -1,0 +1,18 @@
+[package]
+name = "prewarm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Starts a new Git worktree's Cargo build from another worktree's, so only what differs compiles"
+repository = "https://github.com/ilaigibb/prewarm"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+
+[profile.release]
+debug = false
+strip = true
