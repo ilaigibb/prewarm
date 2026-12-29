@@ -32,6 +32,8 @@ const INCREMENTAL_KINDS: usize = 6;
 const RUSTC_INFO: &str = ".rustc_info.json";
 /// Copies mostly wait for the disk.
 const COPIERS: usize = 16;
+/// Bytes.
+const SMALL: u64 = 64 * 1024;
 /// Each reads a checkout with up to two `git` processes per repository in it.
 const READERS: usize = 6;
 /// How long to wait for a closer checkout that is compiling: about what each crate that the next
@@ -378,6 +380,10 @@ impl New<'_> {
         drop(lock);
         let mut theirs = theirs.map_err(|_| "listing its files failed")??;
 
+        log!(
+            "files copied {:.1}s after the start",
+            self.since.elapsed().unwrap_or_default().as_secs_f32()
+        );
         let output = format!("{}/debug", checkout.config.target_dir);
         let paths = rewrite::Paths::new(&source.root, &checkout.root, &output);
         let build = seeding.join("debug/build");
@@ -401,6 +407,10 @@ impl New<'_> {
             }
         }
 
+        log!(
+            "build scripts' files rewritten after {:.1}s",
+            self.since.elapsed().unwrap_or_default().as_secs_f32()
+        );
         // Files that crates read outside every crate need the source's times too.
         let folders: HashMap<&str, &str> =
             crates.iter().map(|(folder, krate)| (krate.name.as_str(), folder.as_str())).collect();
@@ -431,6 +441,10 @@ impl New<'_> {
             .filter(|file| !ours.contains_key(file))
             .collect();
 
+        log!(
+            "what crates read is known after {:.1}s",
+            self.since.elapsed().unwrap_or_default().as_secs_f32()
+        );
         // Before the output is in its place, so no Cargo here sees it with other times.
         let mut kept = 0;
         for (file, content) in &ours {
@@ -447,6 +461,7 @@ impl New<'_> {
             kept += usize::from(self.set_time(source, file, same));
         }
 
+        log!("times set after {:.1}s", self.since.elapsed().unwrap_or_default().as_secs_f32());
         let target = checkout.target_dir();
         // Before `debug`, whose presence says the rest is there.
         for name in checkout.config.copy.iter().map(String::as_str).chain([RUSTC_INFO]) {
@@ -556,7 +571,14 @@ fn copy_output(checkout: &Checkout, from: &Path, to: &Path, incremental: bool) -
         copies.push((incremental.join(&folder).join(&session), to.join(session)));
     }
     copies.push((from.join(RUSTC_INFO), to.join(RUSTC_INFO)));
-    parallel(&copies, COPIERS, |(from, to)| copy_entry(from, to))
+    // By file, or one thread is left with a large crate's folder while the others wait.
+    let mut found = Vec::new();
+    for files in parallel(&copies, COPIERS, |(from, to)| {
+        unless_gone(fs::symlink_metadata(from).and_then(|about| files(from, to, about)))
+    }) {
+        found.extend(files?);
+    }
+    parallel(&found, COPIERS, |file| unless_gone(copy_file(file)))
         .into_iter()
         .collect::<io::Result<()>>()?;
     Ok(())
@@ -587,33 +609,54 @@ fn newest_sessions(incremental: &Path) -> Vec<(String, String)> {
     sessions
 }
 
-/// Copies a file or folder with its times.
-fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
+struct Copy {
+    from: PathBuf,
+    to: PathBuf,
+    about: fs::Metadata,
+}
+
+/// The files in a file or folder, once the folders to put them in are there.
+fn files(from: &Path, to: &Path, about: fs::Metadata) -> io::Result<Vec<Copy>> {
     let name = from.file_name().unwrap_or_default().to_string_lossy();
     // What a compiler that was killed left behind.
     if name.starts_with(".tmp") || name.starts_with("rmeta") {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let copied: io::Result<()> = (|| {
-        let about = fs::symlink_metadata(from)?;
-        if about.is_dir() {
-            fs::create_dir_all(to)?;
-            for name in names(from) {
-                copy_entry(&from.join(&name), &to.join(&name))?;
-            }
-        } else if about.is_file() {
-            fs::copy(from, to)?;
-            // Windows copies the times.
-            if !cfg!(windows) {
-                set_modified(to, about.modified()?)?;
-            }
+    if about.is_file() {
+        return Ok(vec![Copy { from: from.into(), to: to.into(), about }]);
+    }
+    let mut found = Vec::new();
+    if about.is_dir() {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            // Read with the folder on Windows, so this asks the disk nothing.
+            let to = to.join(entry.file_name());
+            found.extend(unless_gone(
+                entry.metadata().and_then(|about| files(&entry.path(), &to, about)),
+            )?);
         }
-        Ok(())
-    })();
-    match copied {
-        // Something other than Cargo removed it meanwhile.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        copied => copied,
+    }
+    Ok(found)
+}
+
+/// Copies a file with its times.
+fn copy_file(Copy { from, to, about }: &Copy) -> io::Result<()> {
+    // Windows' own copy shares a large file's blocks, but takes over twice as long as this for a
+    // small one.
+    if cfg!(windows) && about.len() < SMALL {
+        fs::write(to, fs::read(from)?)?;
+        return set_modified(to, about.modified()?);
+    }
+    fs::copy(from, to)?;
+    if cfg!(windows) { Ok(()) } else { set_modified(to, about.modified()?) }
+}
+
+/// Something other than Cargo may remove a file meanwhile.
+fn unless_gone<T: Default>(done: io::Result<T>) -> io::Result<T> {
+    match done {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        done => done,
     }
 }
 
