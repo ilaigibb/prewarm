@@ -119,6 +119,25 @@ fn it_starts_from_the_checkout_that_leaves_the_fewest_crates() {
     assert_eq!(runs(new.join("target/debug/app")), "app part engine part");
 }
 
+/// Cargo merges the settings of every folder above a checkout, and flags in one make every crate
+/// another build.
+#[test]
+fn a_checkout_under_other_cargo_settings_comes_last() {
+    let scratch = Scratch::new();
+    let main = repository(&scratch);
+    let flags = "[build]\nrustflags = [\"--cfg\", \"other\"]\n";
+    write(scratch.folder("flagged/.cargo/config.toml"), flags);
+    let edited = worktree(&scratch, &main, "flagged/edited");
+    write(edited.join("app/src/part.rs"), "pub fn say() -> &'static str { \"edited\" }\n");
+    prewarm(&edited, "cargo build");
+    prewarm(&main, "cargo build");
+    // The main checkout has every file the same, but none of its crates fit here.
+    let new = worktree(&scratch, &main, "flagged/new");
+    let (said, compiled) = prewarm(&new, "cargo build");
+    assert!(said.contains(&format!("started this build from {}", edited.display())), "{said}");
+    assert_eq!(compiled, crates(&["app"]));
+}
+
 /// A submodule has its own copy in each checkout of the parent, which its own Git does not list.
 #[test]
 fn a_submodule_starts_from_the_parents_other_checkouts() {
