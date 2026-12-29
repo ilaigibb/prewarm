@@ -25,7 +25,8 @@ impl Scratch {
     }
 
     pub fn folder(&self, name: &str) -> PathBuf {
-        self.0.join(name)
+        // Through its parts, so a nested name is written the way Windows prints it.
+        self.0.join(name).components().collect()
     }
 }
 
