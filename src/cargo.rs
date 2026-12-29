@@ -118,16 +118,14 @@ pub fn cargo(checkout: &Checkout, args: &[OsString]) -> Result<Run> {
             let cores = thread::available_parallelism().map_or(1, |cores| cores.get());
             cargo.env("CARGO_BUILD_JOBS", cores.div_ceil(2).to_string());
         }
-        match &rust {
-            Some(rust) if rust.remaps => {
-                if env::var_os("RUSTC_WRAPPER").is_none() {
-                    cargo.env("RUSTC_WRAPPER", env::current_exe()?);
-                }
-            }
-            Some(_) => log!(
+        let remaps = rust.as_ref().is_some_and(|rust| rust.remaps);
+        if remaps && env::var_os("RUSTC_WRAPPER").is_none() {
+            cargo.env("RUSTC_WRAPPER", env::current_exe()?);
+        }
+        if rust.is_some() && !remaps {
+            log!(
                 "this version of Rust has no -Zremap-cwd-prefix, so the first edit of each crate in a new checkout compiles all of it"
-            ),
-            None => {}
+            );
         }
     }
     let mut child = cargo.spawn().map_err(|error| format!("could not start cargo: {error}"))?;

@@ -79,7 +79,7 @@ impl<'a> Paths<'a> {
             let before = at.checked_sub(1).map(|before| text[before]);
             if let Some((end, separator, inside)) = self.path(before, &text[at..]) {
                 moved.extend_from_slice(&text[copied..at]);
-                let inside = inside.then_some(self.output.as_slice()).unwrap_or_default();
+                let inside = if inside { self.output.as_slice() } else { &[] };
                 let parts = self.to.iter().map(Cow::as_ref).chain(inside.iter().copied());
                 for part in parts {
                     moved.extend_from_slice(part.as_bytes());
