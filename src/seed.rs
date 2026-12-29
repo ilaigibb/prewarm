@@ -268,15 +268,15 @@ impl New<'_> {
             sources.sort_by_key(Source::rank);
             let mut leading: Vec<_> = sources
                 .iter_mut()
-                .enumerate()
-                .filter(|(_, source)| may(source))
-                .take_while(|(at, source)| *at < READERS && !source.sure)
+                .filter(|source| may(source))
+                .take(READERS)
+                .take_while(|source| !source.sure)
                 .collect();
             if leading.is_empty() {
                 return sources.iter().position(may);
             }
             thread::scope(|scope| {
-                for (_, source) in &mut leading {
+                for source in &mut leading {
                     scope.spawn(|| {
                         // Removed meanwhile, or unreadable.
                         if self.compare(source, Edits::Read).is_err() {
