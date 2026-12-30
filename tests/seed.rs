@@ -30,6 +30,20 @@ fn a_new_checkout_compiles_only_what_it_changed() {
     assert_eq!(runs(main.join("target/debug/app")), "app part engine part");
 }
 
+#[test]
+fn a_crate_gets_the_arguments_the_settings_name_for_it() {
+    let scratch = Scratch::new();
+    let main = repository(&scratch);
+    let say = "pub fn say() -> String { format!(\"{}\", cfg!(more)) }\n";
+    for part in ["engine/src/part.rs", "app/src/part.rs"] {
+        write(main.join(part), say);
+    }
+    write(main.join("prewarm.toml"), "[rustc]\nengine = [\"--cfg=more\"]\n");
+    commit(&main);
+    prewarm(&main, "cargo build");
+    assert_eq!(runs(main.join("target/debug/app")), "app false engine true");
+}
+
 /// Nothing else fails when a new version of Rust stops reusing the data: builds only get slow.
 #[test]
 fn the_first_edit_reuses_the_parts_of_a_crate_it_left_alone() {

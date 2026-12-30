@@ -47,6 +47,11 @@ timings = ".data/timings.jsonl"
 SQLX_OFFLINE = "true"
 TAURI_CONFIG = { file = "tauri.dev.json" }
 
+# More arguments for rustc, by the name of a crate, with `_` for `-`. Unstable flags work too.
+# Not in CI, where Cargo runs rustc itself.
+[rustc]
+engine = ["-Zunstable-options", "--jobs-frontend=4"]
+
 # What `prewarm build` makes: once per distinct set of inputs, shared by every checkout.
 [programs]
 packages = ["app", "server"]

@@ -20,6 +20,9 @@ pub struct Config {
     pub env_files: Vec<String>,
     /// Variables Cargo gets when the environment does not have them.
     pub set: BTreeMap<String, Value>,
+    /// More arguments for rustc when it compiles these crates. Cargo does not see them, so a change
+    /// here compiles nothing by itself.
+    pub rustc: BTreeMap<String, Vec<String>>,
     /// Files and folders the build reads that are in no crate it uses.
     pub inputs: Vec<String>,
     /// A folder that tests get for temporary files, empty at each run. The system's own can be slow,
@@ -77,6 +80,7 @@ impl Default for Config {
             env: Vec::new(),
             env_files: Vec::new(),
             set: BTreeMap::new(),
+            rustc: BTreeMap::new(),
             inputs: Vec::new(),
             test_temp: None,
             timings: None,

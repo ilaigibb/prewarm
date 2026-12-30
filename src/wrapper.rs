@@ -19,6 +19,9 @@ use crate::checkout::{Checkout, path};
 /// for these compiles alone: a crate or build script that sees it takes the compiler for a nightly.
 const REMAP: &str = "-Zremap-cwd-prefix=.";
 
+/// Holds the `rustc` setting, as JSON.
+pub const ARGS: &str = "PREWARM_RUSTC_ARGS";
+
 /// Whether Cargo asks for a compile, by the compiler it names first.
 pub fn is_compile(args: &[OsString]) -> bool {
     let name = args.first().and_then(|first| Path::new(first).file_stem());
@@ -31,15 +34,19 @@ pub fn compile(args: &[OsString]) -> ExitCode {
     match env::current_dir() {
         Ok(folder) if incremental => {
             let mut previous = None;
+            let mut name = None;
             for arg in &args[1..] {
                 match Path::new(arg).strip_prefix(&folder) {
                     // Debug info records the object files' names, which start with this folder.
                     Ok(inside) if previous == Some("--out-dir") => rustc.arg(inside),
                     _ => rustc.arg(arg),
                 };
+                if previous == Some("--crate-name") {
+                    name = arg.to_str();
+                }
                 previous = arg.to_str();
             }
-            rustc.arg(REMAP).env("RUSTC_BOOTSTRAP", "1");
+            rustc.arg(REMAP).args(more_args(name)).env("RUSTC_BOOTSTRAP", "1");
         }
         _ => {
             rustc.args(&args[1..]);
@@ -55,6 +62,13 @@ pub fn compile(args: &[OsString]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// What `prewarm.toml` adds for this crate.
+fn more_args(name: Option<&str>) -> Vec<String> {
+    let more = env::var(ARGS).ok();
+    let more = more.and_then(|more| serde_json::from_str::<BTreeMap<String, _>>(&more).ok());
+    name.and_then(|name| more?.remove(name)).unwrap_or_default()
 }
 
 /// A checkout's compiler.
