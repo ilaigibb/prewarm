@@ -20,8 +20,8 @@ pub struct Config {
     pub env_files: Vec<String>,
     /// Variables Cargo gets when the environment does not have them.
     pub set: BTreeMap<String, Value>,
-    /// More arguments for rustc when it compiles these crates. Cargo does not see them, so a change
-    /// here compiles nothing by itself.
+    /// More arguments for rustc when it compiles these crates incrementally. Cargo does not see
+    /// them, so a change here compiles nothing by itself.
     pub rustc: BTreeMap<String, Vec<String>>,
     /// Files and folders the build reads that are in no crate it uses.
     pub inputs: Vec<String>,

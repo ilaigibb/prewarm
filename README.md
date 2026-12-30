@@ -48,7 +48,7 @@ SQLX_OFFLINE = "true"
 TAURI_CONFIG = { file = "tauri.dev.json" }
 
 # More arguments for rustc, by the name of a crate, with `_` for `-`. Unstable flags work too.
-# Not in CI, where Cargo runs rustc itself.
+# Only for incremental compiles, and not in CI, where Cargo runs rustc itself.
 [rustc]
 engine = ["-Zunstable-options", "--jobs-frontend=4"]
 
