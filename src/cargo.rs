@@ -134,7 +134,9 @@ pub fn cargo(
         }
         let remaps = rust.as_ref().is_some_and(|rust| rust.remaps);
         if remaps && env::var_os("RUSTC_WRAPPER").is_none() {
-            cargo.env("RUSTC_WRAPPER", env::current_exe()?);
+            cargo
+                .env("RUSTC_WRAPPER", env::current_exe()?)
+                .env(wrapper::ARGS, serde_json::to_string(&checkout.config.rustc)?);
         }
     }
     let mut child = cargo.spawn().map_err(|error| format!("could not start cargo: {error}"))?;
