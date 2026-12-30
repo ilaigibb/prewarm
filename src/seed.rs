@@ -297,9 +297,9 @@ impl New<'_> {
         let more = if next.complete != better.complete {
             self.crates.len()
         } else if next.compiles != better.compiles {
-            next.compiles - better.compiles
+            next.compiles.saturating_sub(better.compiles)
         } else {
-            next.changed - better.changed
+            next.changed.saturating_sub(better.changed)
         };
         WAIT_PER_CRATE * u32::try_from(more).unwrap_or(u32::MAX)
     }
@@ -432,8 +432,10 @@ impl New<'_> {
             ours.extend(state(&checkout.root, &outside, Edits::Read)?);
             theirs.extend(state(&source.root, &outside, Edits::Read)?);
         }
-        let watched: Vec<String> = watched(&build, &checkout.root, &folders)
+        // With what crates read that Git ignores.
+        let watched: BTreeSet<String> = watched(&build, &checkout.root, &folders)
             .into_iter()
+            .chain(outside)
             .filter(|file| !ours.contains_key(file))
             .collect();
 

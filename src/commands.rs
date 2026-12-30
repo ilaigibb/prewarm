@@ -39,24 +39,26 @@ pub fn check(checkout: &Checkout, chosen: &[String]) -> Result<bool> {
     let mut args = vec!["check".to_owned(), "--locked".into()];
     args.extend(beside_programs(checkout, &crates, chosen));
     args.push("--all-targets".into());
-    compile(checkout, "check", chosen, args, &[])
+    compile(checkout, "check", &crates, chosen, args, &[])
 }
 
 /// Clippy on these crates or on every one, with warnings as errors.
 pub fn clippy(checkout: &Checkout, chosen: &[String]) -> Result<bool> {
-    known(&crates(&checkout.root)?, chosen)?;
+    let crates = crates(&checkout.root)?;
+    known(&crates, chosen)?;
     let mut args = vec!["clippy".to_owned(), "--locked".into()];
     match chosen {
         [] => args.push("--workspace".into()),
         _ => args.extend(chosen.iter().flat_map(|name| ["--package".into(), name.clone()])),
     }
     args.push("--all-targets".into());
-    compile(checkout, "clippy", chosen, args, &["--", "-D", "warnings"])
+    compile(checkout, "clippy", &crates, chosen, args, &["--", "-D", "warnings"])
 }
 
 fn compile(
     checkout: &Checkout,
     kind: &str,
+    crates: &BTreeMap<String, Crate>,
     chosen: &[String],
     args: Vec<String>,
     last: &[&str],
@@ -75,7 +77,7 @@ fn compile(
         "crates": chosen,
         "ms": { "seed": run.seed, "compile": run.compile, "total": total },
     });
-    timings::record(checkout, kind, run.ok, Some(&report), details);
+    timings::record(checkout, kind, run.ok, Some((&report, crates)), details);
     Ok(run.ok)
 }
 
@@ -155,13 +157,15 @@ pub fn test(checkout: &Checkout, chosen: &[String]) -> Result<bool> {
     let report = timings::take_report(&checkout.target_dir());
     // An edit meanwhile may not be what was tested.
     if run.ok && now()? == before {
+        // Another test run here may have passed meanwhile.
+        let passed = fs::read_to_string(&file).unwrap_or_default();
         let latest = [before.as_str()].into_iter().chain(passed.lines()).take(PASSED_KEPT);
-        fs::write(&file, latest.collect::<Vec<_>>().join("\n"))?;
+        let _ = fs::write(&file, latest.collect::<Vec<_>>().join("\n"));
     }
     let details = json!({
         "crates": chosen,
         "ms": { "seed": run.seed, "compile": run.compile, "test": run.run, "total": started.elapsed().as_millis() },
     });
-    timings::record(checkout, "test", run.ok, Some(&report), details);
+    timings::record(checkout, "test", run.ok, Some((&report, &crates)), details);
     Ok(run.ok)
 }

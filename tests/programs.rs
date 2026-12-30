@@ -90,6 +90,11 @@ fn the_cache_keeps_the_newest_programs_and_those_of_the_main_branch() {
     let main = configured(&scratch);
     git(&main, "update-ref refs/remotes/origin/main HEAD");
     let (folder, _) = build(&main);
+    // What is left when one of several programs ran while its folder was deleted.
+    fs::remove_file(folder.join("app").with_extension(std::env::consts::EXE_EXTENSION)).unwrap();
+    write(folder.join("running"), "");
+    assert_eq!(build(&main).0, folder);
+    assert_eq!(runs(folder.join("app")), "app part engine part");
     let cache = folder.parent().unwrap();
     let old = |minutes: u64| SystemTime::now() - Duration::from_secs(minutes * 60);
     let touch = |folder: &Path, at| {

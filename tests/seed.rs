@@ -174,9 +174,9 @@ fn a_submodule_starts_from_the_parents_other_checkouts() {
 }
 
 /// A build script that writes what it read of a file outside its crate, which an install made in
-/// each checkout, into a folder of its own in the build output.
+/// each checkout, into a folder of its own in the build output. A crate compiles such a file in.
 #[test]
-fn a_build_script_runs_again_only_when_a_file_it_watches_differs() {
+fn a_file_git_ignores_compiles_again_only_what_read_another_version() {
     let scratch = Scratch::new();
     let main = repository(&scratch);
     write(main.join("prewarm.toml"), "target-dir = \"target/dev\"\ncopy = [\"cache\"]\n");
@@ -196,26 +196,32 @@ fn main() {
 "#,
     );
     write(main.join("engine/src/part.rs"), "pub fn say() -> &'static str { env!(\"SAID\") }\n");
+    write(
+        main.join("other/src/lib.rs"),
+        "pub const READ: &str = include_str!(\"../../installed/read.txt\");\n",
+    );
     commit(&main);
-    write(main.join("installed/said.txt"), "one");
+    let install = |checkout: &Path, content: &str| {
+        for file in ["said.txt", "read.txt"] {
+            write(checkout.join("installed").join(file), content);
+        }
+    };
+    install(&main, "one");
     prewarm(&main, "cargo build");
 
     let same = worktree(&scratch, &main, "same");
-    write(same.join("installed/said.txt"), "one");
+    install(&same, "one");
     assert_eq!(prewarm(&same, "cargo build").1, crates(&[]));
     let requests = fs::read_to_string(same.join("target/dev/cache/requests")).unwrap();
     assert!(requests.starts_with(&*same.to_string_lossy()), "{requests}");
     let differs = worktree(&scratch, &main, "differs");
-    write(differs.join("installed/said.txt"), "two");
+    install(&differs, "two");
     // Written before the source compiled, so its time alone would say nothing changed.
     let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    File::options()
-        .write(true)
-        .open(differs.join("installed/said.txt"))
-        .unwrap()
-        .set_modified(old)
-        .unwrap();
-    assert_eq!(prewarm(&differs, "cargo build").1, crates(&["engine", "app"]));
+    for file in ["said.txt", "read.txt"] {
+        set_modified(&differs.join("installed").join(file), old);
+    }
+    assert_eq!(prewarm(&differs, "cargo build").1, crates(&["engine", "app", "other"]));
     assert_eq!(runs(differs.join("target/dev/debug/app")), "app part engine two");
 }
 

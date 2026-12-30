@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::{
     checkout::{Checkout, path},
+    crates::Crate,
     util::{Result, git},
 };
 
@@ -111,7 +112,13 @@ fn round(seconds: f64) -> f64 {
 }
 
 /// Adds a run to the log, when the settings name one. `details` is what this command alone knows.
-pub fn record(checkout: &Checkout, kind: &str, ok: bool, report: Option<&Report>, details: Value) {
+pub fn record(
+    checkout: &Checkout,
+    kind: &str,
+    ok: bool,
+    report: Option<(&Report, &BTreeMap<String, Crate>)>,
+    details: Value,
+) {
     let Some(file) = &checkout.config.timings else {
         return;
     };
@@ -123,8 +130,7 @@ pub fn record(checkout: &Checkout, kind: &str, ok: bool, report: Option<&Report>
             "branch": git(&checkout.root, &["branch", "--show-current"])?,
             "result": if ok { "ok" } else { "failed" },
         });
-        let summary = report.map(|report| {
-            let crates = crate::crates::crates(&checkout.root).unwrap_or_default();
+        let summary = report.map(|(report, crates)| {
             report.summary(|name| crates.values().any(|krate| krate.member && krate.name == name))
         });
         for more in [Some(details.clone()), summary].into_iter().flatten() {

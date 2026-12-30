@@ -21,6 +21,7 @@ use crate::{
     crates::{Crate, crates},
     download, rewrite, seed, timings,
     util::{Result, git, lock_file, log, names, set_modified, without_hash},
+    wrapper,
 };
 
 /// Older ones are deleted, but never those of the settings' branch.
@@ -211,7 +212,15 @@ pub fn key(
 
 /// The key of a test run's or a build's inputs as they are now.
 pub fn current_key(checkout: &Checkout, args: &[String], inputs: &[String]) -> Result<String> {
-    Ok(key(args, &build_env(checkout)?, &contents(&checkout.root, inputs)?))
+    Ok(key(args, &key_env(checkout)?, &contents(&checkout.root, inputs)?))
+}
+
+/// What outside the checkout's files decides what compiles.
+fn key_env(checkout: &Checkout) -> Result<BTreeMap<String, String>> {
+    let mut env = build_env(checkout)?;
+    // A toolchain file can name a channel, whose compiler changes.
+    env.extend(wrapper::rust(checkout, None).map(|rust| ("rustc -vV".to_owned(), rust.version)));
+    Ok(env)
 }
 
 struct Build<'a> {
@@ -256,13 +265,11 @@ impl<'a> Build<'a> {
             return false;
         };
         let started = Instant::now();
-        let partial = self.cache.join(format!("{key}.partial"));
+        let partial = self.partial(key);
         let fetched =
             download::download(self.checkout, self.programs, workflow, &artifact(key), &partial);
         let placed = match fetched {
-            Ok(true) if self.complete(&partial) => {
-                fs::rename(&partial, self.cache.join(key)).is_ok()
-            }
+            Ok(true) if self.complete(&partial) => self.place(&partial, key).is_ok(),
             Ok(_) => false,
             Err(error) => {
                 log!("could not ask GitHub for the programs: {error}");
@@ -289,15 +296,38 @@ impl<'a> Build<'a> {
         Ok(lock)
     }
 
-    /// Copies what Cargo built into the cache, whole or not at all.
+    /// Where this process puts programs together. An edit during a build can lead another here too.
+    fn partial(&self, key: &str) -> PathBuf {
+        self.cache.join(format!("{key}.{}.partial", std::process::id()))
+    }
+
+    /// Moves programs into the cache. Some may be there: another process placed them, or they ran
+    /// while the rest of the folder was deleted.
+    fn place(&self, partial: &Path, key: &str) -> Result<()> {
+        let folder = self.cache.join(key);
+        fs::create_dir_all(&folder)?;
+        for file in self.files() {
+            let placed = folder.join(&file);
+            if !placed.exists()
+                && let Err(error) = fs::rename(partial.join(&file), &placed)
+                && !placed.exists()
+            {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies what Cargo built into the cache.
     fn save(&self, key: &str) -> Result<()> {
-        let partial = self.cache.join(format!("{key}.partial"));
+        let partial = self.partial(key);
         let _ = fs::remove_dir_all(&partial);
         fs::create_dir_all(&partial)?;
         for file in self.files() {
             fs::copy(self.checkout.target_dir().join("debug").join(&file), partial.join(&file))?;
         }
-        fs::rename(partial, self.cache.join(key))?;
+        self.place(&partial, key)?;
+        let _ = fs::remove_dir_all(&partial);
         Ok(())
     }
 
@@ -321,7 +351,7 @@ impl<'a> Build<'a> {
         // Every new checkout starts from this branch's, however many edits were built since.
         let branch = format!("origin/{}", self.programs.branch);
         let branch = committed(&self.checkout.root, &self.inputs, &branch)
-            .and_then(|contents| Ok(self::key(&self.args, &build_env(self.checkout)?, &contents)));
+            .and_then(|contents| Ok(self::key(&self.args, &key_env(self.checkout)?, &contents)));
         for (_, old) in keys.into_iter().skip(KEPT) {
             if old != key && !branch.as_ref().is_ok_and(|branch| *branch == old) {
                 let _ = fs::remove_dir_all(self.cache.join(&old));
@@ -378,7 +408,7 @@ impl<'a> Build<'a> {
                 "key": key,
                 "ms": { "lookup": lookup, "seed": run.seed, "compile": run.compile, "total": asked.elapsed().as_millis() },
             });
-            timings::record(self.checkout, "build", run.ok, Some(&report), details);
+            timings::record(self.checkout, "build", run.ok, Some((&report, &self.crates)), details);
             if !run.ok {
                 return Ok(None);
             }
