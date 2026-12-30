@@ -55,9 +55,16 @@ fn checkouts_with_the_same_inputs_share_one_build() {
     let same = worktree(&scratch, &main, "same");
     assert_eq!(build(&same), (folder.clone(), crates(&[])));
     assert!(!same.join("target").exists());
-    // A crate that the program does not use.
+    // A crate that the program does not use. Its manifest counts, as Cargo reads every one.
     write(same.join("other/src/lib.rs"), "// edited");
     assert_eq!(build(&same).0, folder);
+    let own = fs::read_to_string(same.join("other/Cargo.toml")).unwrap();
+    write(same.join("other/Cargo.toml"), &format!("{own}# edited\n"));
+    let key = program(env!("CARGO_BIN_EXE_prewarm"), &same).arg("key").output().unwrap();
+    assert!(key.status.success());
+    let key = String::from_utf8(key.stdout).unwrap();
+    assert_ne!(folder.file_name().unwrap().to_str(), Some(key.trim()));
+    write(same.join("other/Cargo.toml"), &own);
 
     // An edit, whether or not it is committed, a new file, and a setting are each another build.
     write(same.join("engine/src/part.rs"), "pub fn say() -> &'static str { \"new\" }\n");
@@ -119,13 +126,18 @@ fn a_file_the_settings_miss_is_named() {
     let main = configured(&scratch);
     write(main.join("shared/said.txt"), "one");
     write(main.join("watched.txt"), "one");
+    write(main.join("clippy.toml"), "");
     write(
         main.join("app/src/part.rs"),
         "pub fn say() -> &'static str { include_str!(\"../../shared/said.txt\") }\n",
     );
     write(
         main.join("engine/build.rs"),
-        "fn main() { println!(\"cargo::rerun-if-changed=../watched.txt\") }\n",
+        "fn main() {
+            for file in [\"watched.txt\", \"clippy.toml\", \"other/Cargo.toml\"] {
+                println!(\"cargo::rerun-if-changed=../{file}\")
+            }
+        }\n",
     );
     commit(&main);
     let warning =

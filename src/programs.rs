@@ -73,8 +73,8 @@ pub fn beside_programs(
 }
 
 /// The files and folders that go into these crates, and with `tests` into their tests: the
-/// workspace's settings, the crates and every crate from a folder they use, and `inputs` from the
-/// settings. A crate in a submodule counts all of it.
+/// workspace's settings, every crate's manifest, the crates and every crate from a folder they use,
+/// and `inputs` from the settings. A crate in a submodule counts all of it.
 pub fn inputs(
     checkout: &Checkout,
     crates: &BTreeMap<String, Crate>,
@@ -100,9 +100,17 @@ pub fn inputs(
         submodule.cloned().unwrap_or_else(|| folder.to_owned())
     };
     let settings = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "prewarm.toml"];
+    // Cargo reads those of the whole workspace, and so do some build scripts.
+    let manifests = crates
+        .keys()
+        .filter(|folder| !folder.is_empty() && !folders.contains(folder.as_str()))
+        .filter(|folder| !submodules.iter().any(|submodule| inside(submodule, folder)))
+        .map(|folder| format!("{folder}/Cargo.toml"))
+        .collect::<Vec<_>>();
     let all: BTreeSet<String> = settings
         .map(String::from)
         .into_iter()
+        .chain(manifests)
         .chain(folders.into_iter().map(whole))
         .chain(checkout.config.inputs.iter().cloned())
         .collect();
@@ -351,7 +359,9 @@ impl<'a> Build<'a> {
         let target = &self.checkout.config.target_dir;
         read.retain(|file| {
             let known = self.inputs.iter().any(|input| inside(input, file));
-            !known && !inside(target, file) && path(root, file).is_file()
+            // Clippy ran in this folder too, and its settings change no program.
+            let of_clippy = file == "clippy.toml" || file == ".clippy.toml";
+            !known && !of_clippy && !inside(target, file) && path(root, file).is_file()
         });
         Ok(read)
     }
