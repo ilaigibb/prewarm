@@ -14,7 +14,7 @@ use crate::{
     checkout::{Checkout, path},
     config::Value,
     seed,
-    util::{Result, log},
+    util::Result,
     wrapper,
 };
 
@@ -129,11 +129,6 @@ pub fn cargo(checkout: &Checkout, args: &[OsString], temp: Option<&Path>) -> Res
         let remaps = rust.as_ref().is_some_and(|rust| rust.remaps);
         if remaps && env::var_os("RUSTC_WRAPPER").is_none() {
             cargo.env("RUSTC_WRAPPER", env::current_exe()?);
-        }
-        if rust.is_some() && !remaps {
-            log!(
-                "this version of Rust has no -Zremap-cwd-prefix, so the first edit of each crate in a new checkout compiles all of it"
-            );
         }
     }
     let mut child = cargo.spawn().map_err(|error| format!("could not start cargo: {error}"))?;

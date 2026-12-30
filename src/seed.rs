@@ -63,6 +63,10 @@ pub fn seed(checkout: &Checkout, rust: &Rust) -> Result<()> {
     }
     if let Err(error) = start(checkout, rust, &target) {
         log!("every crate compiles, as no other build could be copied: {error}");
+    } else if !rust.moves_incremental {
+        log!(
+            "the first edit of each crate compiles all of it: this Rust reuses no incremental data from another folder"
+        );
     }
     fs::create_dir_all(&debug)?;
     Ok(())

@@ -20,7 +20,7 @@ use crate::{
     config::Programs,
     crates::{Crate, crates},
     download, rewrite, seed, timings,
-    util::{Result, git, lock_file, log, names, set_modified, without_hash},
+    util::{Result, git, lock_file, log, names, real, set_modified, within, without_hash},
     wrapper,
 };
 
@@ -306,10 +306,13 @@ impl<'a> Build<'a> {
     fn place(&self, partial: &Path, key: &str) -> Result<()> {
         let folder = self.cache.join(key);
         fs::create_dir_all(&folder)?;
-        for file in self.files() {
-            let placed = folder.join(&file);
+        // The programs come last, as a folder with all of them is ready. CI adds their debug symbols.
+        let programs: Vec<_> = self.files().collect();
+        let others = names(partial).into_iter().filter(|file| !programs.contains(file));
+        for file in others.collect::<Vec<_>>().iter().chain(&programs) {
+            let placed = folder.join(file);
             if !placed.exists()
-                && let Err(error) = fs::rename(partial.join(&file), &placed)
+                && let Err(error) = fs::rename(partial.join(file), &placed)
                 && !placed.exists()
             {
                 return Err(error.into());
@@ -386,12 +389,17 @@ impl<'a> Build<'a> {
                 }
             }
         }
-        let target = &self.checkout.config.target_dir;
+        // Clippy ran in this folder too, and its settings change no program.
+        let settled: Vec<&str> = [self.checkout.config.target_dir.as_str()]
+            .into_iter()
+            .chain(["clippy.toml", ".clippy.toml"])
+            .chain(self.inputs.iter().map(String::as_str))
+            .collect();
+        let known = |file: &str| settled.iter().any(|input| inside(input, file));
         read.retain(|file| {
-            let known = self.inputs.iter().any(|input| inside(input, file));
-            // Clippy ran in this folder too, and its settings change no program.
-            let of_clippy = file == "clippy.toml" || file == ".clippy.toml";
-            !known && !of_clippy && !inside(target, file) && path(root, file).is_file()
+            // Through a link too, such as an installed package that is a folder of this checkout.
+            let linked = || real(&path(root, file)).ok().and_then(|file| within(root, &file));
+            !known(file) && path(root, file).is_file() && !linked().is_some_and(|file| known(&file))
         });
         Ok(read)
     }
