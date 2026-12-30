@@ -189,7 +189,9 @@ fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).parent().unwrap().to_path_buf();
     let cache = root.join("target/dev/cache");
     fs::create_dir_all(&cache).unwrap();
-    fs::write(cache.join("requests"), root.join("engine").display().to_string()).unwrap();
+    // Generated code can be large.
+    let requests = format!("{}{}", root.join("engine").display(), "\n".repeat(2 << 20));
+    fs::write(cache.join("requests"), requests).unwrap();
     println!("cargo::rerun-if-changed=../installed/said.txt");
     println!("cargo::rustc-env=SAID={}", fs::read_to_string(root.join("installed/said.txt")).unwrap());
 }
@@ -213,7 +215,7 @@ fn main() {
     install(&same, "one");
     assert_eq!(prewarm(&same, "cargo build").1, crates(&[]));
     let requests = fs::read_to_string(same.join("target/dev/cache/requests")).unwrap();
-    assert!(requests.starts_with(&*same.to_string_lossy()), "{requests}");
+    assert!(requests.starts_with(&*same.to_string_lossy()), "{}", requests.trim());
     let differs = worktree(&scratch, &main, "differs");
     install(&differs, "two");
     // Written before the source compiled, so its time alone would say nothing changed.

@@ -6,6 +6,7 @@ use std::{
     ffi::OsString,
     fs::{self, File},
     path::Path,
+    process::Stdio,
     time::Instant,
 };
 
@@ -70,7 +71,7 @@ fn compile(
         .chain(last.iter().copied())
         .map(Into::into)
         .collect();
-    let run = cargo(checkout, &args, None)?;
+    let run = cargo(checkout, &args, None, Stdio::inherit())?;
     let report = timings::take_report(&checkout.target_dir());
     let total = run.seed + run.compile;
     let details = json!({
@@ -94,6 +95,11 @@ fn empty(folder: &Path) -> Result<Option<File>> {
     Ok(Some(lock))
 }
 
+/// The flags for each of a crate's test targets: `--lib`, or `--test` and a name.
+fn tests(krate: &Crate) -> impl Iterator<Item = &[String]> {
+    krate.tests.chunk_by(|_, next| !next.starts_with("--"))
+}
+
 /// These crates' tests, in one Cargo run. It is skipped when they passed with the same inputs.
 pub fn test(checkout: &Checkout, chosen: &[String]) -> Result<bool> {
     if chosen.is_empty() {
@@ -104,22 +110,26 @@ pub fn test(checkout: &Checkout, chosen: &[String]) -> Result<bool> {
     known(&crates, chosen)?;
     let mut args = vec!["test".to_owned(), "--locked".into()];
     args.extend(beside_programs(checkout, &crates, chosen));
-    // These pick only the chosen crates' tests. Cargo takes `--lib` once, for every crate.
+    // Cargo takes `--lib` once, for every crate.
     let mut targets: Vec<&[String]> = Vec::new();
     for krate in crates.values().filter(|krate| chosen.contains(&krate.name)) {
-        let mut flags = krate.tests.as_slice();
-        while let Some((flag, rest)) = flags.split_first() {
-            let (target, rest) =
-                if flag == "--lib" { (&flags[..1], rest) } else { flags.split_at(2) };
+        for target in tests(krate) {
             if !targets.contains(&target) {
                 targets.push(target);
             }
-            flags = rest;
         }
     }
+    // They pick the tests of a program too, when it has a target of that name.
+    let programs = checkout.config.programs.as_ref();
+    let runs = |krate: &&Crate| {
+        chosen.contains(&krate.name)
+            || programs.is_some_and(|programs| programs.packages.contains(&krate.name))
+                && tests(krate).any(|target| targets.contains(&target))
+    };
+    let tested: Vec<_> = crates.values().filter(runs).map(|krate| krate.name.clone()).collect();
+    let inputs = inputs(checkout, &crates, &tested, true);
     args.extend(targets.into_iter().flatten().cloned());
 
-    let inputs = inputs(checkout, &crates, chosen, true);
     // Tests see every variable, so a pass counts only with the same ones. These say where and how fast.
     let same =
         |name: &OsString| name != "CARGO_BUILD_JOBS" && !TEMP.iter().any(|temp| name == temp);
@@ -149,7 +159,8 @@ pub fn test(checkout: &Checkout, chosen: &[String]) -> Result<bool> {
     let temp = checkout.config.test_temp.as_ref().map(|folder| path(&checkout.root, folder));
     // Another test run here may have it. Then these tests use the system's.
     let held = temp.as_deref().map(empty).transpose()?.flatten();
-    let run = cargo(checkout, &run_args, temp.as_deref().filter(|_| held.is_some()))?;
+    let own = temp.as_deref().filter(|_| held.is_some());
+    let run = cargo(checkout, &run_args, own, Stdio::inherit())?;
     if let (Some(temp), Some(_)) = (&temp, &held) {
         // What a test left running may have a file open. The next run clears it.
         let _ = fs::remove_dir_all(temp);

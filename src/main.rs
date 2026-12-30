@@ -13,7 +13,12 @@ mod timings;
 mod util;
 mod wrapper;
 
-use std::{env, ffi::OsString, path::PathBuf, process::ExitCode};
+use std::{
+    env,
+    ffi::OsString,
+    path::PathBuf,
+    process::{ExitCode, Stdio},
+};
 
 use checkout::Checkout;
 use serde_json::json;
@@ -69,7 +74,7 @@ fn run(args: &[OsString]) -> Result<bool> {
     };
     let checkout = Checkout::find(&env::current_dir()?)?;
     match command {
-        "cargo" => Ok(cargo::cargo(&checkout, args, None)?.ok),
+        "cargo" => Ok(cargo::cargo(&checkout, args, None, Stdio::inherit())?.ok),
         "seed" => {
             if let Some(rust) = wrapper::rust(&checkout, None) {
                 seed::seed(&checkout, &rust)?;

@@ -63,7 +63,7 @@ fn checkouts_with_the_same_inputs_share_one_build() {
     let key = program(env!("CARGO_BIN_EXE_prewarm"), &same).arg("key").output().unwrap();
     assert!(key.status.success());
     let key = String::from_utf8(key.stdout).unwrap();
-    assert_ne!(folder.file_name().unwrap().to_str(), Some(key.trim()));
+    assert!(!key.contains(folder.file_name().unwrap().to_str().unwrap()));
     write(same.join("other/Cargo.toml"), &own);
 
     // An edit, whether or not it is committed, a new file, and a setting are each another build.

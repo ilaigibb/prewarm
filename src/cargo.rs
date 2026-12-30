@@ -87,7 +87,12 @@ fn parse_env(text: &str) -> impl Iterator<Item = (String, String)> {
 
 /// Runs Cargo in the checkout's build output, which starts from another checkout's. `temp` is where
 /// it and what it runs put temporary files.
-pub fn cargo(checkout: &Checkout, args: &[OsString], temp: Option<&Path>) -> Result<Run> {
+pub fn cargo(
+    checkout: &Checkout,
+    args: &[OsString],
+    temp: Option<&Path>,
+    stdout: Stdio,
+) -> Result<Run> {
     let mut run = Run::default();
     let mut since = Instant::now();
     let mut spent = || {
@@ -116,6 +121,7 @@ pub fn cargo(checkout: &Checkout, args: &[OsString], temp: Option<&Path>) -> Res
         // It changes every crate, so one shell with it compiles everything, and so does the next
         // shell without it.
         .env_remove("RUSTC_BOOTSTRAP")
+        .stdout(stdout)
         .stderr(Stdio::piped());
     if let Some(temp) = temp {
         cargo.envs(TEMP.map(|name| (name, temp)));

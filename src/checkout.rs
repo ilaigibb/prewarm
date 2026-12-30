@@ -113,15 +113,12 @@ pub fn state(root: &Path, paths: &[String], edits: Edits) -> Result<State> {
             .collect(),
     )];
     for submodule in &submodules {
-        asks.push((
-            submodule,
-            paths
-                .iter()
-                .filter(|path| inside(submodule, path))
-                .map(|path| path[submodule.len()..].trim_start_matches('/'))
-                .map(|path| if path.is_empty() { "." } else { path })
-                .collect(),
-        ));
+        let whole = paths.iter().any(|path| inside(path, submodule));
+        let parts = paths
+            .iter()
+            .filter(|path| inside(submodule, path))
+            .map(|path| path[submodule.len()..].trim_start_matches('/'));
+        asks.push((submodule, if whole { vec!["."] } else { parts.collect() }));
     }
     asks.retain(|(_, paths)| !paths.is_empty());
     for listed in parallel(&asks, asks.len(), |(folder, paths)| list(root, folder, paths, edits)) {

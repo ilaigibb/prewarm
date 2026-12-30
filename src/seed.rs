@@ -137,6 +137,11 @@ fn hold(debug: &Path, until: Option<Instant>) -> io::Result<Option<File>> {
     }
 }
 
+/// Whether Cargo runs in this output.
+fn is_busy(debug: &Path) -> bool {
+    matches!(hold(debug, None), Ok(None))
+}
+
 /// A checkout with a build output to copy.
 struct Source {
     root: PathBuf,
@@ -196,7 +201,9 @@ fn start(checkout: &Checkout, rust: &Rust, target: &Path) -> Result<()> {
     let waiting = Instant::now();
     while let Some(at) = new.best(&mut sources, |_| true) {
         let source = sources.swap_remove(at);
-        let wait = if source.busy {
+        // It may have started since they were ranked.
+        let busy = source.busy || is_busy(&source.target.join("debug"));
+        let wait = if busy {
             let next = new.best(&mut sources, |source| !source.busy).map(|at| &sources[at]);
             next.map_or(WAIT_FOR_ONLY, |next| new.worth_waiting(&source, next))
         } else {
@@ -255,7 +262,7 @@ impl New<'_> {
                 compiles: 0,
                 changed: 0,
                 differing: 0,
-                busy: matches!(hold(&debug, None), Ok(None)),
+                busy: is_busy(&debug),
                 ran: None,
                 sure: false,
                 root: root.clone(),

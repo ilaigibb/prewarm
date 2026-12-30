@@ -3,14 +3,12 @@
 
 use std::{
     borrow::Cow,
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
 use crate::util::{modified, plain, set_modified, within};
-
-/// Bigger files are archives and object files, whose paths nothing reads.
-const LARGEST: u64 = 1024 * 1024;
 
 pub struct Paths<'a> {
     from: Vec<Cow<'a, str>>,
@@ -158,13 +156,17 @@ fn starts_with(text: &[u8], parts: &[impl AsRef<str>]) -> Option<(usize, Separat
 
 /// Moves the paths in one text file.
 pub fn file(paths: &Paths, file: &Path) -> io::Result<()> {
-    if fs::metadata(file)?.len() > LARGEST {
-        return Ok(());
+    let mut opened = fs::File::open(file)?;
+    let mut text = Vec::new();
+    // Archives and object files can be large, and have a zero byte near their start.
+    for part in [8 * 1024, u64::MAX] {
+        opened.by_ref().take(part).read_to_end(&mut text)?;
+        if text.contains(&0) {
+            return Ok(());
+        }
     }
-    let text = fs::read(file)?;
-    if text.contains(&0) {
-        return Ok(());
-    }
+    // Windows replaces no file that is open.
+    drop(opened);
     match paths.moved(&text) {
         Some(moved) => replace(file, &moved),
         None => Ok(()),

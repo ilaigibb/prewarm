@@ -5,10 +5,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     env, fs,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde_json::json;
@@ -26,6 +26,8 @@ use crate::{
 
 /// Older ones are deleted, but never those of the settings' branch.
 const KEPT: usize = 6;
+/// How the folders end that programs are put together in.
+const PARTIAL: &str = ".partial";
 
 pub fn programs(checkout: &Checkout) -> Result<&Programs> {
     let programs = checkout.config.programs.as_ref();
@@ -269,7 +271,16 @@ impl<'a> Build<'a> {
         let fetched =
             download::download(self.checkout, self.programs, workflow, &artifact(key), &partial);
         let placed = match fetched {
-            Ok(true) if self.complete(&partial) => self.place(&partial, key).is_ok(),
+            Ok(true) if self.complete(&partial) => {
+                // GitHub's archives do not keep that a file is a program.
+                #[cfg(unix)]
+                for file in self.files() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        fs::set_permissions(partial.join(file), fs::Permissions::from_mode(0o755));
+                }
+                self.place(&partial, key).is_ok()
+            }
             Ok(_) => false,
             Err(error) => {
                 log!("could not ask GitHub for the programs: {error}");
@@ -298,7 +309,7 @@ impl<'a> Build<'a> {
 
     /// Where this process puts programs together. An edit during a build can lead another here too.
     fn partial(&self, key: &str) -> PathBuf {
-        self.cache.join(format!("{key}.{}.partial", std::process::id()))
+        self.cache.join(format!("{key}.{}{PARTIAL}", std::process::id()))
     }
 
     /// Moves programs into the cache. Some may be there: another process placed them, or they ran
@@ -346,6 +357,14 @@ impl<'a> Build<'a> {
                 ))
             })
             .collect();
+        keys.retain(|(at, name)| {
+            let partial = name.ends_with(PARTIAL);
+            // A download takes minutes, so a killed process left this one.
+            if partial && at.elapsed().is_ok_and(|age| age > Duration::from_secs(60 * 60)) {
+                let _ = fs::remove_dir_all(self.cache.join(name));
+            }
+            !partial
+        });
         keys.sort();
         keys.reverse();
         if keys.len() <= KEPT {
@@ -410,7 +429,8 @@ impl<'a> Build<'a> {
             self.args.iter().map(String::as_str).chain(["--timings"]).map(Into::into).collect();
         loop {
             log!("building {} ({key})", self.programs.bins.join(" and "));
-            let run = cargo(self.checkout, &args, None)?;
+            // A macro can print there, and `build` answers with nothing but the folder.
+            let run = cargo(self.checkout, &args, None, io::stderr().into())?;
             let report = timings::take_report(&self.checkout.target_dir());
             let details = json!({
                 "key": key,
