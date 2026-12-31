@@ -11,7 +11,7 @@ use std::{
 };
 
 use crate::{
-    checkout::{Checkout, Content, Edits, State, inside, path, state},
+    checkout::{Checkout, Content, Edits, State, inside, path, state, submodules},
     crates::{Crate, crates},
     rewrite,
     util::{
@@ -40,12 +40,20 @@ const READERS: usize = 6;
 /// one leaves would take. With no other to copy, about what every crate would.
 const WAIT_PER_CRATE: Duration = Duration::from_secs(10);
 const WAIT_FOR_ONLY: Duration = Duration::from_secs(45 * 60);
+/// How many fewer crates a copy must leave to compile to replace a build output. Choosing and
+/// copying one takes about as long as two or three.
+const WORTH_REPLACING: usize = 5;
+/// What `base` was when prewarm last looked for an output to copy.
+const BASE: &str = "prewarm-base";
 
-/// Makes sure the checkout has a build output, compiled by this version of Rust.
+/// Makes sure the checkout has a build output, compiled by this version of Rust. One that a rebase
+/// left mostly out of date is replaced when another checkout has compiled the same since.
 pub fn seed(checkout: &Checkout, rust: &Rust) -> Result<()> {
     let target = checkout.target_dir();
     let debug = target.join("debug");
-    if debug.exists() && !other_rust(&target, &rust.version) {
+    let base = base(&checkout.root);
+    let looked = || fs::read_to_string(target.join(BASE)).is_ok_and(|last| last == base);
+    if debug.exists() && !other_rust(&target, &rust.version) && looked() {
         return Ok(());
     }
     fs::create_dir_all(&target)?;
@@ -58,37 +66,78 @@ pub fn seed(checkout: &Checkout, rust: &Rust) -> Result<()> {
     if debug.exists() && other_rust(&target, &rust.version) {
         drop_output(&target)?;
     }
-    if debug.exists() {
+    let replaces = debug.exists();
+    if replaces && (looked() || is_busy(&debug)) {
         return Ok(());
     }
-    if let Err(error) = start(checkout, rust, &target) {
-        log!("every crate compiles, as no other build could be copied: {error}");
-    } else if !rust.moves_incremental {
-        log!(
-            "the first edit of each crate compiles all of it: this Rust reuses no incremental data from another folder"
-        );
+    let started = if replaces && other_outputs(checkout) {
+        Ok(false)
+    } else {
+        start(checkout, rust, &target)
+    };
+    match started {
+        // Cargo compiles what is out of date in it, as always.
+        Err(_) if debug.exists() => {}
+        Err(error) => log!("every crate compiles, as no other build could be copied: {error}"),
+        Ok(true) if !rust.moves_incremental => {
+            log!(
+                "the first edit of each crate compiles all of it: this Rust reuses no incremental data from another folder"
+            );
+        }
+        Ok(_) => {}
     }
     fs::create_dir_all(&debug)?;
+    fs::write(target.join(BASE), base)?;
     Ok(())
+}
+
+/// What changes when a rebase or merge moves what most crates build on: the lockfile, and which
+/// commit each submodule is at. It runs before every build, so it reads files and starts no Git.
+fn base(root: &Path) -> String {
+    let heads = submodules(root).into_iter().map(|submodule| {
+        let folder = root.join(submodule);
+        let link = fs::read_to_string(folder.join(".git")).unwrap_or_default();
+        let git = folder.join(link.trim().strip_prefix("gitdir: ").unwrap_or(".git"));
+        fs::read_to_string(git.join("HEAD")).unwrap_or_default()
+    });
+    let lockfile = fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
+    heads.chain([lockfile]).collect()
+}
+
+/// Whether Cargo built here in another folder too, such as a plain `cargo build` or a release. A copy
+/// gives files that changed here times from before they did, and Cargo would not see the change there.
+fn other_outputs(checkout: &Checkout) -> bool {
+    let own = checkout.target_dir();
+    [checkout.root.join("target"), own.clone()].iter().any(|parent| {
+        names(parent).iter().filter(|name| !name.starts_with("prewarm-")).any(|name| {
+            let folder = parent.join(name);
+            // A build for another platform has a folder around it.
+            let mut outputs = names(&folder).into_iter().map(|name| folder.join(name));
+            (folder != own.join("debug") && folder.join(".fingerprint").exists())
+                || (folder != own && outputs.any(|output| output.join(".fingerprint").exists()))
+        })
+    })
 }
 
 /// Moves away an output that another version of Rust compiled. Cargo would compile every crate
 /// again in it, where a copy may have them.
 fn drop_output(target: &Path) -> Result<()> {
+    match move_away(target) {
+        Ok(()) => log!("starting the build output again, as another version of Rust compiled it"),
+        Err(error) => log!("every crate compiles: another Rust compiled the output, and {error}"),
+    }
+    Ok(())
+}
+
+fn move_away(target: &Path) -> Result<()> {
     let debug = target.join("debug");
     if hold(&debug, None)?.is_none() {
-        return Ok(());
+        return Err(format!("Cargo is running in {}", debug.display()).into());
     }
     let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
-    if let Err(error) = fs::rename(&debug, target.join(format!("{DROPPED}{}", at.as_nanos()))) {
-        log!(
-            "every crate compiles: another Rust compiled {}, which is in use: {error}",
-            debug.display()
-        );
-        return Ok(());
-    }
+    fs::rename(&debug, target.join(format!("{DROPPED}{}", at.as_nanos())))
+        .map_err(|error| format!("{} is in use: {error}", debug.display()))?;
     let _ = fs::remove_file(target.join(RUSTC_INFO));
-    log!("starting the build output again, as another version of Rust compiled it");
     Ok(())
 }
 
@@ -151,6 +200,8 @@ struct Source {
     complete: bool,
     /// How many of the checkout's crates it leaves to compile.
     compiles: usize,
+    /// Their folders.
+    stale: BTreeSet<String>,
     /// Those with files of their own that differ, or that never compiled there.
     changed: usize,
     differing: usize,
@@ -174,6 +225,13 @@ impl Source {
     }
 }
 
+/// The output this checkout has already, by folders of its crates.
+struct Own {
+    compiled: BTreeSet<String>,
+    /// Those that Cargo compiles again, as far as their files say. A new lockfile may add more.
+    stale: BTreeSet<String>,
+}
+
 /// The checkout that starts, as it is before anything is copied.
 struct New<'a> {
     checkout: &'a Checkout,
@@ -186,7 +244,9 @@ struct New<'a> {
     incremental: bool,
 }
 
-fn start(checkout: &Checkout, rust: &Rust, target: &Path) -> Result<()> {
+/// Copies the best output there is, whether or not this checkout has one already. False when the one
+/// it has stays.
+fn start(checkout: &Checkout, rust: &Rust, target: &Path) -> Result<bool> {
     let since = SystemTime::now();
     let crates = crates(&checkout.root)?;
     let inputs: Vec<String> =
@@ -197,10 +257,21 @@ fn start(checkout: &Checkout, rust: &Rust, target: &Path) -> Result<()> {
             .collect();
     let state = state(&checkout.root, &inputs, Edits::Read)?;
     let new = New { checkout, crates, inputs, state, since, incremental: rust.moves_incremental };
+    let debug = target.join("debug");
+    let own = debug.exists().then(|| new.own(&debug));
+    if own.as_ref().is_some_and(|own| own.stale.len() < WORTH_REPLACING) {
+        return Ok(false);
+    }
     let mut sources = new.sources(&rust.version);
     let waiting = Instant::now();
     while let Some(at) = new.best(&mut sources, |_| true) {
         let source = sources.swap_remove(at);
+        // It may be gone, when a copy failed after moving it away.
+        if let Some(own) = own.as_ref().filter(|_| debug.exists())
+            && !new.worth_replacing(&debug, own, &source)
+        {
+            return Ok(false);
+        }
         // It may have started since they were ranked.
         let busy = source.busy || is_busy(&source.target.join("debug"));
         let wait = if busy {
@@ -235,7 +306,7 @@ fn start(checkout: &Checkout, rust: &Rust, target: &Path) -> Result<()> {
                         count => format!("{count} crates"),
                     },
                 );
-                return Ok(());
+                return Ok(true);
             }
             Err(error) => log!("did not copy {}: {error}", source.root.display()),
         }
@@ -260,6 +331,7 @@ impl New<'_> {
             let mut source = Source {
                 complete: built_programs(checkout, &debug) && cargo_config(root) == config,
                 compiles: 0,
+                stale: BTreeSet::new(),
                 changed: 0,
                 differing: 0,
                 busy: is_busy(&debug),
@@ -315,17 +387,80 @@ impl New<'_> {
         WAIT_PER_CRATE * u32::try_from(more).unwrap_or(u32::MAX)
     }
 
+    fn own(&self, debug: &Path) -> Own {
+        let times = compiled(debug, &self.crates);
+        let time = |folder: &str| times.get(self.crates[folder].name.as_str());
+        let owners = self.owners();
+        let mut stale: BTreeSet<&str> = BTreeSet::new();
+        for (file, content) in &self.state {
+            let owner = owners.get(file.as_str()).copied();
+            let Some((owner, at)) = owner.and_then(|owner| Some((owner, time(owner)?))) else {
+                continue;
+            };
+            // A folder's time changes with files outside Git too.
+            let is_file = !matches!(content, Content::Folder(_));
+            if is_file && modified(&path(&self.checkout.root, file)).map_or(true, |now| now > *at) {
+                stale.insert(owner);
+            }
+        }
+        self.with_users(&mut stale);
+        stale.retain(|folder| time(folder).is_some());
+        Own {
+            compiled: self.crates.keys().filter(|folder| time(folder).is_some()).cloned().collect(),
+            stale: stale.into_iter().map(String::from).collect(),
+        }
+    }
+
+    /// Whether a source leaves clearly less to compile than the output this checkout has, of what
+    /// that one has compiled.
+    fn worth_replacing(&self, debug: &Path, own: &Own, source: &Source) -> bool {
+        let units = |debug: &Path| names(&debug.join(".fingerprint"));
+        let ours: HashSet<&str> = self.crates.values().map(|krate| krate.name.as_str()).collect();
+        let there: HashSet<String> = units(&source.target.join("debug")).into_iter().collect();
+        // Crates from registries that only this output has, such as with other features.
+        let lost = units(debug)
+            .iter()
+            .filter(|unit| !ours.contains(without_hash(unit)) && !there.contains(*unit))
+            .count();
+        let stale: BTreeSet<String> = source.stale.intersection(&own.compiled).cloned().collect();
+        source.complete
+            && !source.busy
+            // Not for one that compiles what is ready here.
+            && stale.is_subset(&own.stale)
+            && stale.len() + lost + WORTH_REPLACING <= own.stale.len()
+    }
+
+    /// The crate each file is in, the innermost when one is inside another.
+    fn owners(&self) -> HashMap<&str, &str> {
+        self.state
+            .keys()
+            .filter_map(|file| {
+                let owner = self.crates.keys().rev().filter(|folder| inside(folder, file));
+                Some((file.as_str(), owner.max_by_key(|folder| folder.len())?.as_str()))
+            })
+            .collect()
+    }
+
+    /// Adds every crate that uses one of these, as it compiles too.
+    fn with_users<'a>(&'a self, changed: &mut BTreeSet<&'a str>) {
+        loop {
+            let before = changed.len();
+            for (folder, krate) in &self.crates {
+                let mut uses = krate.uses.iter().chain(&krate.dev_uses);
+                if uses.any(|used| changed.contains(used.as_str())) {
+                    changed.insert(folder);
+                }
+            }
+            if changed.len() == before {
+                break;
+            }
+        }
+    }
+
     /// Works out how much a source leaves to compile.
     fn compare(&self, source: &mut Source, edits: Edits) -> Result<()> {
         let Self { crates, inputs, state: ours, .. } = self;
-        // The crate each file is in, the innermost when one is inside another.
-        let owners: HashMap<&str, &str> = ours
-            .keys()
-            .filter_map(|file| {
-                let owner = crates.keys().rev().filter(|folder| inside(folder, file));
-                Some((file.as_str(), owner.max_by_key(|folder| folder.len())?.as_str()))
-            })
-            .collect();
+        let owners = self.owners();
         let compiled = compiled(&source.target.join("debug"), crates);
         let theirs = state(&source.root, inputs, edits)?;
         let mut changed: BTreeSet<&str> = crates
@@ -357,22 +492,13 @@ impl New<'_> {
                 None => everything |= file != "clippy.toml",
             }
         }
-        let own = changed.len();
-        // Every crate that uses a changed one compiles too.
-        loop {
-            let before = changed.len();
-            for (folder, krate) in crates {
-                let mut uses = krate.uses.iter().chain(&krate.dev_uses);
-                if uses.any(|used| changed.contains(used.as_str())) {
-                    changed.insert(folder);
-                }
-            }
-            if changed.len() == before {
-                break;
-            }
+        source.changed = changed.len();
+        if everything {
+            changed.extend(crates.keys().map(String::as_str));
         }
-        source.compiles = if everything { crates.len() } else { changed.len() };
-        source.changed = own;
+        self.with_users(&mut changed);
+        source.compiles = changed.len();
+        source.stale = changed.into_iter().map(String::from).collect();
         source.differing = differing;
         source.ran = compiled.values().max().copied();
         Ok(())
@@ -450,6 +576,11 @@ impl New<'_> {
             .filter(|file| !ours.contains_key(file))
             .collect();
 
+        let target = checkout.target_dir();
+        // Before the times change: the one it replaces would take a changed file for an old one.
+        if target.join("debug").exists() {
+            move_away(&target)?;
+        }
         // Before the output is in its place, so no Cargo here sees it with other times.
         let mut kept = 0;
         for (file, content) in &ours {
@@ -466,7 +597,6 @@ impl New<'_> {
             kept += usize::from(self.set_time(source, file, same));
         }
 
-        let target = checkout.target_dir();
         // Before `debug`, whose presence says the rest is there.
         for name in checkout.config.copy.iter().map(String::as_str).chain([RUSTC_INFO]) {
             let (from, to) = (seeding.join(name), target.join(name));

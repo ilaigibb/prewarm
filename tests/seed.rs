@@ -333,3 +333,109 @@ fn an_output_of_another_rust_version_starts_again_from_one_of_this_version() {
     assert_eq!(prewarm(&new, "cargo build").1, crates(&[]));
     assert!(!new.join("target/debug/old").exists());
 }
+
+/// `app` uses `a` to `e`, which use `base`. Built in the main checkout and in a worktree of it.
+fn layers(scratch: &Scratch) -> (PathBuf, PathBuf) {
+    let main = scratch.folder("main");
+    write(
+        main.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"[a-e]*\", \"mor*\"]\nresolver = \"3\"\n",
+    );
+    write(main.join(".gitignore"), "target\n");
+    write(main.join("base/Cargo.toml"), &manifest("base", ""));
+    write(main.join("base/src/lib.rs"), "pub fn say() -> String { \"base\".into() }\n");
+    let middle = ["a", "b", "c", "d", "e"];
+    for name in middle {
+        let uses = "[dependencies]\nbase = { path = \"../base\" }\n";
+        write(main.join(name).join("Cargo.toml"), &manifest(name, uses));
+        write(main.join(name).join("src/lib.rs"), &says(name));
+    }
+    let uses = middle.map(|name| format!("{name} = {{ path = \"../{name}\" }}\n")).concat();
+    write(main.join("app/Cargo.toml"), &manifest("app", &format!("[dependencies]\n{uses}")));
+    let said = middle.map(|name| format!("{name}::say()")).join(", ");
+    write(
+        main.join("app/src/main.rs"),
+        &format!("fn main() {{ println!(\"{{}}\", [{said}].join(\" \")) }}\n"),
+    );
+    commit(&main);
+    prewarm(&main, "cargo build");
+    let tree = worktree(scratch, &main, "tree");
+    prewarm(&tree, "cargo build");
+    (main, tree)
+}
+
+fn says(name: &str) -> String {
+    format!("pub fn say() -> String {{ format!(\"{name}-{{}}\", base::say()) }}\n")
+}
+
+/// Commits what changed in the main checkout with a new lockfile, and builds it there.
+fn move_main(main: &Path) {
+    write(main.join("more/Cargo.toml"), &manifest("more", ""));
+    write(main.join("more/src/lib.rs"), "");
+    commit(main);
+    prewarm(main, "cargo build");
+}
+
+#[test]
+fn a_merge_that_leaves_most_crates_out_of_date_starts_from_where_they_compiled() {
+    let scratch = Scratch::new();
+    let (main, tree) = layers(&scratch);
+    // A branch that changed a crate itself compiles that one either way.
+    write(tree.join("a/src/lib.rs"), &says("own"));
+    git(&tree, "commit -q -a -m own");
+    prewarm(&tree, "cargo build");
+    write(main.join("base/src/lib.rs"), "pub fn say() -> String { \"new\".into() }\n");
+    move_main(&main);
+    git(&tree, "merge -q main -m merge");
+
+    let lock = File::open(tree.join("target/debug/.cargo-lock")).unwrap();
+    lock.lock().unwrap();
+    let (said, _) = prewarm(&tree, "seed");
+    assert!(!said.contains("started"), "while Cargo runs there: {said}");
+    drop(lock);
+    let (said, compiled) = prewarm(&tree, "cargo build");
+    assert!(said.contains(&format!("started this build from {}", main.display())), "{said}");
+    assert_eq!(compiled, crates(&["a", "app"]));
+    assert_eq!(runs(tree.join("target/debug/app")), "own-new b-new c-new d-new e-new");
+    assert_eq!(prewarm(&tree, "cargo build").1, crates(&[]));
+}
+
+#[test]
+fn a_crate_a_branch_changed_and_compiled_stays_compiled() {
+    let scratch = Scratch::new();
+    let (main, tree) = layers(&scratch);
+    write(tree.join("a/src/lib.rs"), &says("own"));
+    git(&tree, "commit -q -a -m own");
+    prewarm(&tree, "cargo build");
+    for name in ["b", "c", "d", "e"] {
+        write(main.join(name).join("src/lib.rs"), &says("new"));
+    }
+    move_main(&main);
+    git(&tree, "merge -q main -m merge");
+    // The main checkout has all of these, but not `a`.
+    let (said, compiled) = prewarm(&tree, "cargo build");
+    assert!(!said.contains("started this build"), "{said}");
+    assert_eq!(compiled, crates(&["app", "b", "c", "d", "e", "more"]));
+    assert_eq!(runs(tree.join("target/debug/app")), "own-base new-base new-base new-base new-base");
+}
+
+/// A copy gives files the times of another checkout. Cargo would then find that nothing changed since
+/// it built in a folder that prewarm does not replace, and keep a program of the old code.
+#[test]
+fn an_output_stays_when_cargo_built_in_another_folder_too() {
+    let scratch = Scratch::new();
+    let (main, tree) = layers(&scratch);
+    write(main.join("base/src/lib.rs"), "pub fn say() -> String { \"new\".into() }\n");
+    move_main(&main);
+    let plain = || {
+        let mut cargo = program("cargo", &tree);
+        cargo.args(["build", "--target-dir", "target/plain"]).stderr(Stdio::null());
+        assert!(cargo.status().unwrap().success());
+        runs(tree.join("target/plain/debug/app"))
+    };
+    assert_eq!(plain(), "a-base b-base c-base d-base e-base");
+    git(&tree, "merge -q main");
+    let (said, _) = prewarm(&tree, "cargo build");
+    assert!(!said.contains("started this build"), "{said}");
+    assert_eq!(plain(), "a-new b-new c-new d-new e-new");
+}
