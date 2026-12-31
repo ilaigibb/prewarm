@@ -422,20 +422,24 @@ fn a_crate_a_branch_changed_and_compiled_stays_compiled() {
 /// A copy gives files the times of another checkout. Cargo would then find that nothing changed since
 /// it built in a folder that prewarm does not replace, and keep a program of the old code.
 #[test]
-fn an_output_stays_when_cargo_built_in_another_folder_too() {
+fn nothing_is_copied_when_cargo_built_in_another_folder_too() {
     let scratch = Scratch::new();
     let (main, tree) = layers(&scratch);
+    let new = worktree(&scratch, &main, "new");
     write(main.join("base/src/lib.rs"), "pub fn say() -> String { \"new\".into() }\n");
     move_main(&main);
-    let plain = || {
-        let mut cargo = program("cargo", &tree);
+    let plain = |tree: &Path| {
+        let mut cargo = program("cargo", tree);
         cargo.args(["build", "--target-dir", "target/plain"]).stderr(Stdio::null());
         assert!(cargo.status().unwrap().success());
         runs(tree.join("target/plain/debug/app"))
     };
-    assert_eq!(plain(), "a-base b-base c-base d-base e-base");
-    git(&tree, "merge -q main");
-    let (said, _) = prewarm(&tree, "cargo build");
-    assert!(!said.contains("started this build"), "{said}");
-    assert_eq!(plain(), "a-new b-new c-new d-new e-new");
+    // One has an output of prewarm's to replace, and the other none yet.
+    for tree in [tree, new] {
+        assert_eq!(plain(&tree), "a-base b-base c-base d-base e-base");
+        git(&tree, "merge -q main");
+        let (said, _) = prewarm(&tree, "cargo build");
+        assert!(!said.contains("started this build"), "{said}");
+        assert_eq!(plain(&tree), "a-new b-new c-new d-new e-new");
+    }
 }

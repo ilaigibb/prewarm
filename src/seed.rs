@@ -66,12 +66,11 @@ pub fn seed(checkout: &Checkout, rust: &Rust) -> Result<()> {
     if debug.exists() && other_rust(&target, &rust.version) {
         drop_output(&target)?;
     }
-    let replaces = debug.exists();
-    if replaces && (looked() || is_busy(&debug)) {
+    if debug.exists() && (looked() || is_busy(&debug)) {
         return Ok(());
     }
-    let started = if replaces && other_outputs(checkout) {
-        Ok(false)
+    let started = if other_outputs(checkout) {
+        Err("Cargo built in another folder here, which would miss changes after a copy".into())
     } else {
         start(checkout, rust, &target)
     };
