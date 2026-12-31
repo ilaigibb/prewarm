@@ -337,10 +337,7 @@ fn an_output_of_another_rust_version_starts_again_from_one_of_this_version() {
 /// `app` uses `a` to `e`, which use `base`. Built in the main checkout and in a worktree of it.
 fn layers(scratch: &Scratch) -> (PathBuf, PathBuf) {
     let main = scratch.folder("main");
-    write(
-        main.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"[a-e]*\", \"mor*\"]\nresolver = \"3\"\n",
-    );
+    write(main.join("Cargo.toml"), "[workspace]\nmembers = [\"[a-em]*\"]\nresolver = \"3\"\n");
     write(main.join(".gitignore"), "target\n");
     write(main.join("base/Cargo.toml"), &manifest("base", ""));
     write(main.join("base/src/lib.rs"), "pub fn say() -> String { \"base\".into() }\n");
