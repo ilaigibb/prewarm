@@ -334,14 +334,14 @@ fn an_output_of_another_rust_version_starts_again_from_one_of_this_version() {
     assert!(!new.join("target/debug/old").exists());
 }
 
-/// `app` uses `a` to `e`, which use `base`. Built in the main checkout and in a worktree of it.
+/// `app` uses `a` to `h`, which use `base`. Built in the main checkout and in a worktree of it.
 fn layers(scratch: &Scratch) -> (PathBuf, PathBuf) {
     let main = scratch.folder("main");
-    write(main.join("Cargo.toml"), "[workspace]\nmembers = [\"[a-em]*\"]\nresolver = \"3\"\n");
+    write(main.join("Cargo.toml"), "[workspace]\nmembers = [\"[a-hm]*\"]\nresolver = \"3\"\n");
     write(main.join(".gitignore"), "target\n");
     write(main.join("base/Cargo.toml"), &manifest("base", ""));
     write(main.join("base/src/lib.rs"), "pub fn say() -> String { \"base\".into() }\n");
-    let middle = ["a", "b", "c", "d", "e"];
+    let middle = ["a", "b", "c", "d", "e", "f", "g", "h"];
     for name in middle {
         let uses = "[dependencies]\nbase = { path = \"../base\" }\n";
         write(main.join(name).join("Cargo.toml"), &manifest(name, uses));
@@ -393,7 +393,10 @@ fn a_merge_that_leaves_most_crates_out_of_date_starts_from_where_they_compiled()
     let (said, compiled) = prewarm(&tree, "cargo build");
     assert!(said.contains(&format!("started this build from {}", main.display())), "{said}");
     assert_eq!(compiled, crates(&["a", "app"]));
-    assert_eq!(runs(tree.join("target/debug/app")), "own-new b-new c-new d-new e-new");
+    assert_eq!(
+        runs(tree.join("target/debug/app")),
+        "own-new b-new c-new d-new e-new f-new g-new h-new"
+    );
     assert_eq!(prewarm(&tree, "cargo build").1, crates(&[]));
 }
 
@@ -404,16 +407,19 @@ fn a_crate_a_branch_changed_and_compiled_stays_compiled() {
     write(tree.join("a/src/lib.rs"), &says("own"));
     git(&tree, "commit -q -a -m own");
     prewarm(&tree, "cargo build");
-    for name in ["b", "c", "d", "e"] {
+    // Enough that a copy would leave less to compile, though it lacks `a`.
+    for name in ["b", "c", "d", "e", "f", "g", "h"] {
         write(main.join(name).join("src/lib.rs"), &says("new"));
     }
     move_main(&main);
     git(&tree, "merge -q main -m merge");
-    // The main checkout has all of these, but not `a`.
     let (said, compiled) = prewarm(&tree, "cargo build");
     assert!(!said.contains("started this build"), "{said}");
-    assert_eq!(compiled, crates(&["app", "b", "c", "d", "e", "more"]));
-    assert_eq!(runs(tree.join("target/debug/app")), "own-base new-base new-base new-base new-base");
+    assert_eq!(compiled, crates(&["app", "b", "c", "d", "e", "f", "g", "h", "more"]));
+    assert_eq!(
+        runs(tree.join("target/debug/app")),
+        "own-base new-base new-base new-base new-base new-base new-base new-base"
+    );
 }
 
 /// A copy gives files the times of another checkout. Cargo would then find that nothing changed since
@@ -433,10 +439,10 @@ fn nothing_is_copied_when_cargo_built_in_another_folder_too() {
     };
     // One has an output of prewarm's to replace, and the other none yet.
     for tree in [tree, new] {
-        assert_eq!(plain(&tree), "a-base b-base c-base d-base e-base");
+        assert_eq!(plain(&tree), "a-base b-base c-base d-base e-base f-base g-base h-base");
         git(&tree, "merge -q main");
         let (said, _) = prewarm(&tree, "cargo build");
         assert!(!said.contains("started this build"), "{said}");
-        assert_eq!(plain(&tree), "a-new b-new c-new d-new e-new");
+        assert_eq!(plain(&tree), "a-new b-new c-new d-new e-new f-new g-new h-new");
     }
 }
