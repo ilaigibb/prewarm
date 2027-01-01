@@ -7,9 +7,9 @@ const here = import.meta.dirname, out = path.join(process.env.RUNNER_TEMP, 'logs
 const plan = JSON.parse(fs.readFileSync(path.join(here, 'plan.json'), 'utf8')), names = Object.keys(plan.variants)
 const projects = {
 	ripgrep: { from: ['https://github.com/BurntSushi/ripgrep', '14.1.1'], edit: 'crates/core/main.rs', rounds: 3, release: true },
-	'rust-analyzer': { from: ['https://github.com/rust-lang/rust-analyzer', '2026-06-01'], edit: 'crates/hir/src/lib.rs', rounds: 1, edits: 4, pick: ['-p', 'rust-analyzer'] },
+	'rust-analyzer': { from: ['https://github.com/rust-lang/rust-analyzer', '2026-06-01'], edit: 'crates/hir/src/lib.rs', rounds: 3, pick: ['-p', 'rust-analyzer'] },
 	// The workflow has put it in place, with its generated files.
-	amberite: { edit: 'packages/engine/src/lib.rs', rounds: 1, edits: 4, pick: ['-p', 'amberite-core'] },
+	amberite: { edit: 'packages/engine/src/lib.rs', rounds: 2, pick: ['-p', 'amberite-core'] },
 }
 const project = process.env.EXP_PROJECT, p = projects[project], dir = `C:/p/${project}`
 fs.mkdirSync(out, { recursive: true })
