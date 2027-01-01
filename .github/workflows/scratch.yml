@@ -39,9 +39,13 @@ jobs:
       - name: Build what engine needs, and the profiling driver
         run: |
           export RUSTUP_TOOLCHAIN=1.99.1
-          (cd experiment/scratch/heap && RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C link-args=-Wl,-rpath,$(rustc --print sysroot)/lib" cargo build --release --target-dir /tmp/heap-target) > /tmp/heap-build.txt 2>&1 &
+          (unset RUSTC_WRAPPER; cd experiment/scratch/heap && RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C link-args=-Wl,-rpath,$(rustc --print sysroot)/lib" cargo build --release --target-dir /tmp/heap-target) > /tmp/heap-build.txt 2>&1 &
           driver=$!
-          RUSTC_WRAPPER=$PWD/experiment/scratch/save.sh CARGO_INCREMENTAL=1 CARGO_TARGET_DIR=/tmp/t SQLX_OFFLINE=true cargo test --locked --package engine --no-default-features --lib --no-run 2>&1 | tail -30
+          export RUSTC_WRAPPER=$PWD/experiment/scratch/save.sh CARGO_INCREMENTAL=1 CARGO_TARGET_DIR=/tmp/t SQLX_OFFLINE=true
+          cargo test --locked --package engine --no-default-features --lib --no-run 2>&1 | tail -30
+          cargo build --locked --package engine --no-default-features --lib 2>&1 | tail -5
+          unset RUSTC_WRAPPER
+          test -f /tmp/exp/lib.sh && test -f /tmp/exp/test.sh
           wait $driver || { tail -40 /tmp/heap-build.txt; exit 1; }
           ls -la /tmp/exp; df -h /tmp; free -m
       - name: Replay
@@ -52,7 +56,7 @@ jobs:
           for what in lib test; do RUSTC_BIN=$mine WANT_HEAP=1 WANT_CONF=prof:true,prof_active:true,lg_prof_sample:18 $r $what heap -Ztime-passes; done
           RUSTC_BIN=$mine WANT_HEAP=1 WANT_CONF=prof:true,prof_active:true,lg_prof_sample:18 $r test heap4 -Ztime-passes -Zunstable-options --jobs-frontend=4
           RUSTC_BIN=$off $r lib stats -Zmeta-stats -Zinput-stats -Zincremental-info -Zquery-dep-graph || true
-          for d in /tmp/exp/out/*-heap*; do node experiment/scratch/symbols.mjs $d; done
+          for d in /tmp/exp/out/*-heap*; do node experiment/scratch/symbols.mjs $d || true; done
       - if: ${{ !cancelled() }}
         run: cd /tmp/exp/out && tar caf /tmp/heap.tar.zst . && ls -la /tmp/heap.tar.zst
       - if: ${{ !cancelled() }}
