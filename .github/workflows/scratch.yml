@@ -34,7 +34,11 @@ jobs:
           for p in rustc rust-std cargo; do for c in $p-nightly-*/*/; do [ -d "$c" ] && cp -a "$c." out/; done; done
           rustup toolchain link causes "$PWD/out" && rustc +causes -vV && cargo +causes -V
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libseccomp-dev bubblewrap > /dev/null; corepack enable; chmod +x scratch/wrap.sh; df -h / /mnt
-      - run: cargo install --quiet --git https://github.com/rust-lang/measureme --tag 12.0.3 summarize 2>&1 | tail -1; command -v summarize
+      - run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          m="--git https://github.com/rust-lang/measureme --tag 12.0.3 summarize"
+          cargo +1.99.1 install $m || cargo +1.99.1 install --locked $m
+          command -v summarize
       - run: node scratch/causes.mjs ${{ matrix.part }}
         env:
           MODE: ${{ matrix.mode }}
