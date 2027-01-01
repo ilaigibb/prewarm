@@ -1,0 +1,64 @@
+name: Scratch, tests of the new version
+on:
+  push:
+    branches: [scratch/fast-next]
+    paths: [scratch/tested.txt]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - { name: Linux one thread, os: ubuntu-latest, suites: tests/ui tests/incremental tests/codegen-units }
+          - { name: Linux four threads, os: ubuntu-latest, suites: tests/ui tests/incremental tests/codegen-units, args: "--parallel-frontend-threads=4" }
+          - { name: Windows one thread, os: windows-latest, suites: tests/ui tests/incremental }
+          - { name: Windows four threads, os: windows-latest, suites: tests/incremental tests/codegen-units tests/ui/async-await tests/ui/traits, args: "--parallel-frontend-threads=4" }
+          - { name: Linux generated code, os: ubuntu-latest, suites: tests/codegen-llvm tests/mir-opt tests/assembly-llvm }
+          - { name: Linux without our changes, os: ubuntu-latest, suites: tests/ui tests/codegen-llvm tests/mir-opt, commit: 121ecb7eb4dbe8e83e04c79a6719d7e24fd4a6b6 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: Set-MpPreference -DisableRealtimeMonitoring $true
+        if: runner.os == 'Windows'
+        shell: pwsh
+      - name: Get the compiler
+        run: |
+          git config --global core.autocrlf false && git config --global core.longpaths true
+          commit=${{ matrix.commit }}; commit=${commit:-$(head -1 scratch/tested.txt | tr -d '\r')}
+          mkdir -p r && cd r && git init -q && git remote add origin https://github.com/ilaigibb/rust
+          git fetch -q --depth 400 origin "$commit" && git checkout -q FETCH_HEAD && git log --oneline -3
+          cat > bootstrap.toml <<T
+          change-id = "ignore"
+          [llvm]
+          download-ci-llvm = true
+          [build]
+          docs = false
+          [rust]
+          channel = "nightly"
+          deny-warnings = false
+          incremental = false
+          codegen-units = 16
+          debug-assertions = true
+          debuginfo-level = 0
+          T
+      - name: Build it
+        run: cd r && env -u GITHUB_ACTIONS -u CI python3 x.py build library --stage 1
+      - name: Test it
+        run: |
+          cd r
+          env -u GITHUB_ACTIONS -u CI python3 x.py test ${{ matrix.suites }} --stage 1 --no-fail-fast ${{ matrix.args && format('-- {0}', matrix.args) || '' }} 2>&1 | tee "$RUNNER_TEMP/tests.txt" | grep -E "^test result|^    \[|FAILED|panicked|^failures" | tail -300
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          name: tests-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/tests.txt

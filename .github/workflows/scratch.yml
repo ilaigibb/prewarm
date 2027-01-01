@@ -2,6 +2,7 @@ name: Scratch, whole builds
 on:
   push:
     branches: [scratch/fast-next]
+    paths: [scratch/plan.json, .github/workflows/scratch.yml]
 permissions:
   contents: read
   actions: read
