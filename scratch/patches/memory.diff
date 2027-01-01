@@ -225,6 +225,25 @@ index d62c5c7..e654c3a 100644
  pub mod meth;
  pub mod mir;
  pub mod mono_item;
+diff --git a/compiler/rustc_data_structures/src/memmap.rs b/compiler/rustc_data_structures/src/memmap.rs
+index d64a586..e88c482 100644
+--- a/compiler/rustc_data_structures/src/memmap.rs
++++ b/compiler/rustc_data_structures/src/memmap.rs
+@@ -24,7 +24,14 @@ pub unsafe fn map(file: File) -> io::Result<Self> {
+         // This mapping mode also improves our support for filesystems such as cacheless virtiofs.
+         // For more details see https://github.com/rust-lang/rust/issues/122262
+         //
++        // Windows is the exception. It reserves memory for all of a copy-on-write mapping, which
++        // is over 1 GB for the crates of a large project. Such a mapping shows updates to the file
++        // there too, until the page is written to, so a plain one is not less safe.
++        //
+         // SAFETY: The caller must ensure that this is safe.
++        if cfg!(windows) && std::env::var_os("RUSTC_MEM_MAP").is_some_and(|value| value == "1") {
++            return unsafe { memmap2::MmapOptions::new().map(&file).map(Mmap) };
++        }
+         unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file).map(Mmap) }
+     }
+ }
 diff --git a/compiler/rustc_incremental/src/persist/file_format.rs b/compiler/rustc_incremental/src/persist/file_format.rs
 index 853a5c9..491f3c5 100644
 --- a/compiler/rustc_incremental/src/persist/file_format.rs
