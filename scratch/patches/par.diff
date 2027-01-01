@@ -550,6 +550,30 @@ index d64a5862..e88c4821 100644
          unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file).map(Mmap) }
      }
  }
+diff --git a/compiler/rustc_hir_analysis/src/lib.rs b/compiler/rustc_hir_analysis/src/lib.rs
+index 572200db..3c2666e8 100644
+--- a/compiler/rustc_hir_analysis/src/lib.rs
++++ b/compiler/rustc_hir_analysis/src/lib.rs
+@@ -82,6 +82,7 @@
+ mod variance;
+ 
+ use rustc_abi::{CVariadicStatus, ExternAbi};
++use rustc_data_structures::sync::par_for_each_in;
+ use rustc_hir as hir;
+ use rustc_hir::def::DefKind;
+ use rustc_middle::mir::interpret::GlobalId;
+@@ -155,9 +156,9 @@ pub fn check_crate(tcx: TyCtxt<'_>) {
+ 
+         let _: R = tcx.ensure_result().check_type_wf(());
+ 
+-        for &trait_def_id in tcx.all_local_trait_impls(()).keys() {
++        par_for_each_in(tcx.all_local_trait_impls(()).keys(), |&&trait_def_id| {
+             let _: R = tcx.ensure_result().coherent_trait(trait_def_id);
+-        }
++        });
+         // these queries are executed for side-effects (error reporting):
+         let _: R = tcx.ensure_result().crate_inherent_impls_validity_check(());
+         let _: R = tcx.ensure_result().crate_inherent_impls_overlap_check(());
 diff --git a/compiler/rustc_incremental/src/lib.rs b/compiler/rustc_incremental/src/lib.rs
 index 83646cb0..fcd913c4 100644
 --- a/compiler/rustc_incremental/src/lib.rs
@@ -742,6 +766,37 @@ index c70ceef1..05a69fb6 100644
  }
  
  #[cold]
+diff --git a/compiler/rustc_middle/src/queries.rs b/compiler/rustc_middle/src/queries.rs
+index e44df168..d93bf33a 100644
+--- a/compiler/rustc_middle/src/queries.rs
++++ b/compiler/rustc_middle/src/queries.rs
+@@ -1618,6 +1618,26 @@
+         desc { "finding trait impls of `{}`", tcx.def_path_str(trait_id) }
+     }
+ 
++    /// `trait_impls_of` without the impls whose self type is a struct, enum or union of this crate.
++    /// Those are in `local_adt_trait_impls`, so that a new type which implements the trait only
++    /// invalidates what looks at that type, and not everything that uses the trait.
++    query trait_impls_without_local_adts(trait_id: DefId) -> &'tcx ty::trait_def::TraitImpls {
++        arena_cache
++        desc { "finding trait impls of `{}` for types of other crates", tcx.def_path_str(trait_id) }
++    }
++
++    /// For each struct, enum and union of this crate, the impls with it as their self type, by trait.
++    /// Changes with every impl. Use `local_adt_trait_impls`.
++    query all_local_adt_trait_impls(_: ()) -> &'tcx ty::trait_def::AdtTraitImpls {
++        arena_cache
++        desc { "finding the trait impls of each local type" }
++    }
++
++    /// All impls whose self type is the local `adt`, by trait. Only this crate can have any.
++    query local_adt_trait_impls(adt: LocalDefId) -> Option<&'tcx rustc_data_structures::fx::FxIndexMap<DefId, Vec<DefId>>> {
++        desc { "finding the trait impls of `{}`", tcx.def_path_str(adt) }
++    }
++
+     query specialization_graph_of(trait_id: DefId) -> Result<&'tcx specialization_graph::Graph, ErrorGuaranteed> {
+         desc { "building specialization graph of trait `{}`", tcx.def_path_str(trait_id) }
+         cache_on_disk
 diff --git a/compiler/rustc_middle/src/query/caches.rs b/compiler/rustc_middle/src/query/caches.rs
 index 665d4f4d..05048d61 100644
 --- a/compiler/rustc_middle/src/query/caches.rs
@@ -943,6 +998,166 @@ index 9391764b..e72179e3 100644
      pub fn insert(&self, key: Key, dep_node: DepNodeIndex, value: Value) {
          self.hashmap.borrow_mut().insert(key, WithDepNode::new(dep_node, value));
      }
+diff --git a/compiler/rustc_middle/src/ty/context/impl_interner.rs b/compiler/rustc_middle/src/ty/context/impl_interner.rs
+index 1cce6935..a058ed85 100644
+--- a/compiler/rustc_middle/src/ty/context/impl_interner.rs
++++ b/compiler/rustc_middle/src/ty/context/impl_interner.rs
+@@ -554,7 +554,7 @@ fn for_each_blanket_impl<R: VisitorResult>(
+         trait_def_id: DefId,
+         mut f: impl FnMut(DefId) -> R,
+     ) -> R {
+-        let trait_impls = self.trait_impls_of(trait_def_id);
++        let trait_impls = self.trait_impls_without_local_adts(trait_def_id);
+         for &impl_def_id in trait_impls.blanket_impls() {
+             try_visit!(f(impl_def_id));
+         }
+diff --git a/compiler/rustc_middle/src/ty/mod.rs b/compiler/rustc_middle/src/ty/mod.rs
+index cd9e5f69..53538ffb 100644
+--- a/compiler/rustc_middle/src/ty/mod.rs
++++ b/compiler/rustc_middle/src/ty/mod.rs
+@@ -2501,6 +2501,9 @@ pub fn provide(providers: &mut Providers) {
+     super::util::bug::provide(providers);
+     *providers = Providers {
+         trait_impls_of: trait_def::trait_impls_of_provider,
++        trait_impls_without_local_adts: trait_def::trait_impls_without_local_adts_provider,
++        all_local_adt_trait_impls: trait_def::all_local_adt_trait_impls_provider,
++        local_adt_trait_impls: |tcx, adt| tcx.all_local_adt_trait_impls(()).get(&adt),
+         incoherent_impls: trait_def::incoherent_impls_provider,
+         trait_impls_in_crate: trait_def::trait_impls_in_crate_provider,
+         traits: trait_def::traits_provider,
+diff --git a/compiler/rustc_middle/src/ty/trait_def.rs b/compiler/rustc_middle/src/ty/trait_def.rs
+index 5309e35b..94cbf7cf 100644
+--- a/compiler/rustc_middle/src/ty/trait_def.rs
++++ b/compiler/rustc_middle/src/ty/trait_def.rs
+@@ -3,7 +3,7 @@
+ use rustc_data_structures::fx::FxIndexMap;
+ use rustc_errors::ErrorGuaranteed;
+ use rustc_hir::def::DefKind;
+-use rustc_hir::def_id::{DefId, LOCAL_CRATE};
++use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
+ use rustc_hir::{self as hir, find_attr};
+ use rustc_macros::{Decodable, Encodable, StableHash};
+ use rustc_span::Span;
+@@ -107,6 +107,9 @@ pub struct TraitImpls {
+     non_blanket_impls: FxIndexMap<SimplifiedType, Vec<DefId>>,
+ }
+ 
++/// For each struct, enum and union of this crate, the impls with it as their self type, by trait.
++pub type AdtTraitImpls = FxIndexMap<LocalDefId, FxIndexMap<DefId, Vec<DefId>>>;
++
+ impl TraitImpls {
+     pub fn is_empty(&self) -> bool {
+         self.blanket_impls.is_empty() && self.non_blanket_impls.is_empty()
+@@ -132,6 +135,18 @@ pub fn ancestors(
+ }
+ 
+ impl<'tcx> TyCtxt<'tcx> {
++    /// The impls of the trait whose self type simplifies to `simp`.
++    fn impls_for_simplified_type(self, trait_def_id: DefId, simp: SimplifiedType) -> &'tcx [DefId] {
++        let impls = if let SimplifiedType::Adt(adt) = simp
++            && let Some(adt) = adt.as_local()
++        {
++            self.local_adt_trait_impls(adt).and_then(|traits| traits.get(&trait_def_id))
++        } else {
++            self.trait_impls_without_local_adts(trait_def_id).non_blanket_impls.get(&simp)
++        };
++        impls.map_or(&[], |impls| impls.as_slice())
++    }
++
+     /// Iterate over every impl that could possibly match the self type `self_ty`.
+     ///
+     /// `trait_def_id` MUST BE the `DefId` of a trait.
+@@ -142,12 +157,9 @@ pub fn for_each_relevant_impl<R: VisitorResult>(
+         mut f: impl FnMut(DefId) -> R,
+     ) -> R {
+         let tcx = self;
+-        let trait_impls = tcx.trait_impls_of(trait_def_id);
+         let mut consider_impls_for_simplified_type = |simp| {
+-            if let Some(impls_for_type) = trait_impls.non_blanket_impls().get(&simp) {
+-                for &impl_def_id in impls_for_type {
+-                    try_visit!(f(impl_def_id))
+-                }
++            for &impl_def_id in tcx.impls_for_simplified_type(trait_def_id, simp) {
++                try_visit!(f(impl_def_id))
+             }
+ 
+             R::output()
+@@ -241,7 +253,9 @@ pub fn for_each_relevant_impl<R: VisitorResult>(
+ 
+             // This is only for diagnostics and normally ty vars should be handled by the callers.
+             ty::Infer(ty::TyVar(_)) => {
+-                for &impl_def_id in trait_impls.non_blanket_impls().values().flatten() {
++                for &impl_def_id in
++                    tcx.trait_impls_of(trait_def_id).non_blanket_impls().values().flatten()
++                {
+                     try_visit!(f(impl_def_id));
+                 }
+             }
+@@ -279,16 +293,10 @@ pub fn non_blanket_impls_for_ty(
+         trait_def_id: DefId,
+         self_ty: Ty<'tcx>,
+     ) -> impl Iterator<Item = DefId> {
+-        let impls = self.trait_impls_of(trait_def_id);
+-        if let Some(simp) =
+-            fast_reject::simplify_type(self, self_ty, TreatParams::InstantiateWithInfer)
+-        {
+-            if let Some(impls) = impls.non_blanket_impls.get(&simp) {
+-                return impls.iter().copied();
+-            }
+-        }
+-
+-        [].iter().copied()
++        fast_reject::simplify_type(self, self_ty, TreatParams::InstantiateWithInfer)
++            .map_or(&[][..], |simp| self.impls_for_simplified_type(trait_def_id, simp))
++            .iter()
++            .copied()
+     }
+ 
+     /// Returns an iterator containing all impls for `trait_def_id`.
+@@ -342,6 +350,43 @@ pub(super) fn trait_impls_of_provider(tcx: TyCtxt<'_>, trait_id: DefId) -> Trait
+     impls
+ }
+ 
++/// Query provider for `trait_impls_without_local_adts`.
++pub(super) fn trait_impls_without_local_adts_provider(
++    tcx: TyCtxt<'_>,
++    trait_id: DefId,
++) -> TraitImpls {
++    let impls = tcx.trait_impls_of(trait_id);
++    TraitImpls {
++        blanket_impls: impls.blanket_impls.clone(),
++        non_blanket_impls: impls
++            .non_blanket_impls
++            .iter()
++            .filter(|(simp, _)| !matches!(simp, SimplifiedType::Adt(adt) if adt.is_local()))
++            .map(|(&simp, impls)| (simp, impls.clone()))
++            .collect(),
++    }
++}
++
++/// Query provider for `all_local_adt_trait_impls`.
++pub(super) fn all_local_adt_trait_impls_provider(tcx: TyCtxt<'_>, (): ()) -> AdtTraitImpls {
++    let mut adts = AdtTraitImpls::default();
++    for (&trait_id, impls) in tcx.all_local_trait_impls(()) {
++        for &impl_def_id in impls {
++            let self_ty = tcx.type_of(impl_def_id).instantiate_identity().skip_norm_wip();
++            if let ty::Adt(adt, _) = self_ty.kind()
++                && let Some(adt) = adt.did().as_local()
++            {
++                adts.entry(adt)
++                    .or_default()
++                    .entry(trait_id)
++                    .or_default()
++                    .push(impl_def_id.to_def_id());
++            }
++        }
++    }
++    adts
++}
++
+ /// Query provider for `incoherent_impls`.
+ pub(super) fn incoherent_impls_provider(tcx: TyCtxt<'_>, simp: SimplifiedType) -> &[DefId] {
+     if let Some(def_id) = simp.def()
 diff --git a/compiler/rustc_query_impl/src/incremental.rs b/compiler/rustc_query_impl/src/incremental.rs
 index 341c9f5e..5edf0c66 100644
 --- a/compiler/rustc_query_impl/src/incremental.rs

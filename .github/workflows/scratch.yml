@@ -80,6 +80,7 @@ jobs:
           lto = "${{ matrix.variant.lto || 'thin-local' }}"
           debug = false
           debuginfo-level = 0
+          debuginfo-level-rustc = ${{ matrix.variant.debug || '0' }}
           incremental = false
           [pgo.rustc]
           use = "C:/pgo/rustc-pgo.profdata"

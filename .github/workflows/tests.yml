@@ -1,0 +1,50 @@
+name: Scratch, rustc's own tests
+on:
+  push:
+    branches: [scratch/fast-build]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: one thread, args: "" }
+          - { name: everything on, args: "--parallel-frontend-threads=4", on: "1" }
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Get rustc 1.99.1 with the patch
+        run: |
+          git clone -q --depth 1 --branch 1.99.1 https://github.com/rust-lang/rust "$HOME/r" && cd "$HOME/r"
+          git apply "$GITHUB_WORKSPACE/scratch/patches/par.diff" && git diff --stat
+          cat > bootstrap.toml <<T
+          change-id = "ignore"
+          [llvm]
+          download-ci-llvm = true
+          [rust]
+          deny-warnings = false
+          incremental = false
+          codegen-units = 16
+          debug-assertions = true
+          T
+      - name: Build it
+        run: cd "$HOME/r" && env -u GITHUB_ACTIONS -u CI python3 x.py build library --stage 1
+      - name: Test it
+        run: |
+          cd "$HOME/r"
+          if [ -n "${{ matrix.on }}" ]; then export RUSTC_PAR_CGU=1 RUSTC_MEM_MAP=1 RUSTC_MEM_MIR=1 RUSTC_MEM_ORDER=1 RUSTC_MEM_CHECK=1; fi
+          env -u GITHUB_ACTIONS -u CI python3 x.py test tests/incremental tests/ui tests/codegen-units --stage 1 --no-fail-fast ${{ matrix.args && format('-- {0}', matrix.args) || '' }} 2>&1 | tee "$RUNNER_TEMP/tests.txt" | grep -E "^test result|^    \[|FAILED|panicked|^failures" | tail -300
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          name: tests-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/tests.txt

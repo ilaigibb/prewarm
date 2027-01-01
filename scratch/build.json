@@ -1,6 +1,5 @@
 [
 	{ "name": "par", "patch": "par" },
-	{ "name": "mi", "patch": "mi" },
-	{ "name": "mi-lto", "patch": "mi", "lto": "thin" },
-	{ "name": "mi-lto-v3", "patch": "mi", "lto": "thin", "flags": "-Ctarget-cpu=x86-64-v3" }
+	{ "name": "syms", "patch": "par", "debug": "1" },
+	{ "name": "mi", "patch": "mi" }
 ]
