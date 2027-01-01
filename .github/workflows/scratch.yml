@@ -42,6 +42,8 @@ jobs:
           (unset RUSTC_WRAPPER; cd experiment/scratch/heap && RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C link-args=-Wl,-rpath,$(rustc --print sysroot)/lib" cargo build --release --target-dir /tmp/heap-target) > /tmp/heap-build.txt 2>&1 &
           driver=$!
           export RUSTC_WRAPPER=$PWD/experiment/scratch/save.sh CARGO_INCREMENTAL=1 CARGO_TARGET_DIR=/tmp/t SQLX_OFFLINE=true
+          # The first build of a fresh checkout only generates the contracts, and fails.
+          cargo build --locked --package engine --no-default-features --lib > /tmp/first.txt 2>&1 || grep -m1 'Fix: build again' /tmp/first.txt
           cargo test --locked --package engine --no-default-features --lib --no-run 2>&1 | tail -30
           cargo build --locked --package engine --no-default-features --lib 2>&1 | tail -5
           unset RUSTC_WRAPPER
