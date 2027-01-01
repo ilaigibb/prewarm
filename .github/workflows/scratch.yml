@@ -23,6 +23,7 @@ jobs:
         run: echo "variants=$(jq -c . scratch/build.json)" >> "$GITHUB_OUTPUT"
   build:
     needs: plan
+    name: ${{ matrix.variant.name }}
     strategy:
       fail-fast: false
       matrix:
@@ -47,13 +48,18 @@ jobs:
           cd C:/r
           # Old times, so a build folder from an earlier run is still good for files nobody patched.
           git ls-files -z | xargs -0 touch -d 2020-01-01
-          git apply --verbose "$GITHUB_WORKSPACE/scratch/patches/${{ matrix.variant }}.diff"
+          git apply --verbose "$GITHUB_WORKSPACE/scratch/patches/${{ matrix.variant.patch }}.diff"
           git diff --stat
           sys=$(cygpath -m "$(rustc +1.99.1 --print sysroot)")
           # The official build is made by Cargo 1.98.0 and labels its crates "stable". Both go into the crate IDs.
           old=$(cygpath -m "$(rustc +1.98.0 --print sysroot)")
           sed -i 's/^            "bootstrap".to_string()$/            self.config.channel.to_string()/' src/bootstrap/src/core/builder/cargo.rs
           git diff --stat -- src/bootstrap | grep cargo.rs
+          # Bootstrap keeps the speed profile, and LTO across crates, for a compiler built in two stages. Ours has one, made by the same version.
+          sed -i '/^pub fn apply_pgo/,/^}/s/build_compiler\.stage == 1/build_compiler.stage <= 1/' src/bootstrap/src/core/builder/cargo.rs
+          [ "$(grep -c 'build_compiler.stage <= 1' src/bootstrap/src/core/builder/cargo.rs)" = 2 ]
+          sed -i '/fn is_lto_stage/,/^}/s/build_compiler\.stage != 0/build_compiler.stage < 9/' src/bootstrap/src/core/build_steps/compile.rs
+          grep -q 'build_compiler.stage < 9' src/bootstrap/src/core/build_steps/compile.rs
           # No build.description: it changes the function names, and then the profile fits nothing.
           cat > bootstrap.toml <<T
           change-id = "ignore"
@@ -71,6 +77,7 @@ jobs:
           channel = "stable"
           codegen-units = 1
           codegen-backends = ["llvm"]
+          lto = "${{ matrix.variant.lto || 'thin-local' }}"
           debug = false
           debuginfo-level = 0
           incremental = false
@@ -79,8 +86,11 @@ jobs:
           T
           cat bootstrap.toml
       - name: Build it
+        env:
+          RUSTFLAGS_NOT_BOOTSTRAP: ${{ matrix.variant.flags }}
         run: |
           cd C:/r && env -u GITHUB_ACTIONS -u CI python x.py build compiler --stage 1
+          used=$(grep -rl 'profile-use=C:/pgo/rustc-pgo.profdata' build/x86_64-pc-windows-msvc/stage1-rustc --include='*.json' | grep -c rustc_middle); echo "the speed profile is used: $used"; [ "$used" -gt 0 ]
           dll=$(ls build/x86_64-pc-windows-msvc/stage1/bin/rustc_driver-*.dll)
           grep -aqF 'Cs3f3hDOfqjQb_10rustc_span' "$dll" && echo 'The profile fits: rustc_span has the official ID' || echo '::warning::rustc_span does not have the official ID'
       - name: Keep the compiler and the build folder
@@ -90,7 +100,7 @@ jobs:
           tar -C C:/out -cf - . | zstd -3 -T0 > C:/rustc.tar.zst
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rustc-${{ matrix.variant }}
+          name: rustc-${{ matrix.variant.name }}
           path: C:/rustc.tar.zst
           compression-level: 0
           retention-days: 30
