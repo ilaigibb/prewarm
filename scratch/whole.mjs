@@ -8,12 +8,14 @@ const plan = JSON.parse(fs.readFileSync(path.join(here, 'plan.json'), 'utf8')), 
 const projects = {
 	ripgrep: { from: ['https://github.com/BurntSushi/ripgrep', '14.1.1'], edit: 'crates/core/main.rs', rounds: 3, release: true },
 	'rust-analyzer': { from: ['https://github.com/rust-lang/rust-analyzer', '2026-06-01'], edit: 'crates/hir/src/lib.rs', rounds: 1, pick: ['-p', 'rust-analyzer'] },
+	// The workflow has put it in place, with its generated files.
+	amberite: { edit: 'packages/engine/src/lib.rs', rounds: 1, pick: ['-p', 'amberite-core'] },
 }
 const project = process.env.EXP_PROJECT, p = projects[project], dir = `C:/p/${project}`
 fs.mkdirSync(out, { recursive: true })
 const must = (cmd, args, cwd) => { const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', maxBuffer: 1e9 }); if (r.status !== 0) { console.log(cmd, args.join(' '), r.stderr?.slice(-3000)); process.exit(1) } return r.stdout.trim() }
 must('rustc', ['+1.99.1', '--edition=2024', '-O', path.join(here, 'whole.rs'), '-o', tool])
-must('git', ['clone', '-q', '--depth', '1', '--branch', p.from[1], p.from[0], dir])
+if (p.from) must('git', ['clone', '-q', '--depth', '1', '--branch', p.from[1], p.from[0], dir])
 fs.rmSync(path.join(dir, 'rust-toolchain.toml'), { force: true }); fs.rmSync(path.join(dir, 'rust-toolchain'), { force: true })
 must('cargo', ['+1.99.1', 'fetch', '--locked'], dir)
 const results = [], line = path.join(out, 'line.json')
