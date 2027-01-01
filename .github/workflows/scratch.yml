@@ -50,6 +50,21 @@ jobs:
             /c/c/$name/bin/rustc -vV && ls -la /c/c/$name/bin/*.dll
           done
       - run: node experiment/scratch/measure.mjs base
+      - name: Keep what was prepared, for later runs
+        run: |
+          (git ls-files -o -i --exclude-standard --directory | grep -vE 'node_modules|^target/'; echo) | sed '/^$/d' > C:/generated.txt; cat C:/generated.txt
+          cp "$RUNNER_TEMP"/lib.txt "$RUNNER_TEMP"/test.txt /c/t/
+          tar -cf - -C C:/ --exclude=incremental t | zstd -3 -T0 > C:/base.tar.zst
+          tar -cf - -T C:/generated.txt | zstd -3 -T0 > C:/generated.tar.zst
+          ls -la C:/*.zst
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: engine-base
+          path: |
+            C:/base.tar.zst
+            C:/generated.tar.zst
+          compression-level: 0
+          retention-days: 14
       - name: Get the profiler, and put the symbols where the compiler says they are
         env:
           GH_TOKEN: ${{ github.token }}
