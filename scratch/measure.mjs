@@ -12,6 +12,8 @@ if (process.argv[2] === 'base') {
 	must('rustc', ['--edition=2024', '-O', path.join(here, 'replay.rs'), '-o', tool])
 	const env = { CARGO_INCREMENTAL: '1', CARGO_TARGET_DIR: 'C:/t', RUSTC_WRAPPER: tool, EXP_DIR: dir, SQLX_OFFLINE: 'true' }, which = ['--locked', '--package', 'engine', '--no-default-features', '--lib']
 	const t = performance.now()
+	// The first build of a fresh checkout only generates the contracts, and fails.
+	run('cargo', ['build', ...which], env)
 	must('cargo', ['test', ...which, '--no-run'], env); must('cargo', ['build', ...which], env)
 	console.log(`everything once: ${((performance.now() - t) / 1000).toFixed(0)} s`)
 	process.exit()
