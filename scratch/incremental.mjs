@@ -13,10 +13,15 @@ const cargo = () => run('cargo', ['test', '--locked', '--package', 'amberite-app
 const wanted = { checked: 'typeck_root', borrows: 'mir_borrowck', parts: 'codegen_module' }
 const count = (crate) => {
 	const dir = path.join(prof, crate), file = fs.readdirSync(dir).find((f) => f.endsWith('.mm_profdata'))
-	const said = run('summarize', ['summarize', path.join(dir, file.replace('.mm_profdata', ''))]).stdout.split('\n').map((l) => l.split('|').map((c) => c.trim()))
-	const head = said.find((l) => l.includes('Item count')), at = head?.indexOf('Item count')
-	const of = (name) => Number(said.find((l) => l[1] === name || l[1] === name.replace('_root', ''))?.[at] ?? 0)
-	return Object.fromEntries(Object.entries(wanted).map(([k, name]) => [k, of(name)]))
+	const base = path.join(dir, file.replace('.mm_profdata', '')), did = run('summarize', ['summarize', '--json', base])
+	const json = fs.readdirSync(dir).find((f) => f.endsWith('.json'))
+	if (!json) throw new Error(`summarize, ${did.status}: ${did.stdout} ${did.stderr} ${did.error} ${fs.readdirSync(dir)}`)
+	const events = JSON.parse(fs.readFileSync(path.join(dir, json), 'utf8')).query_data
+	const ms = (d) => (d?.secs ?? 0) * 1000 + (d?.nanos ?? 0) / 1e6
+	const passes = fs.readFileSync(path.join(dir, 'passes'), 'utf8').split('\n').flatMap((l) => { const m = /^time:\s+([\d.]+);.*?\s(\S+)$/.exec(l.trim()); return m && m[1] > 0.3 ? [`${m[2]} ${m[1]}`] : [] })
+	const top = events.map((e) => [e.label, ms(e.self_time), e.invocation_count, ms(e.incremental_load_time)]).sort((a, b) => b[1] - a[1]).slice(0, 14).map(([l, t, n]) => `${l} ${(t / 1000).toFixed(2)} s, ${n} times`)
+	const of = (name) => events.find((e) => e.label === name)?.invocation_count ?? 0
+	return { ...Object.fromEntries(Object.entries(wanted).map(([k, name]) => [k, of(name) || of(name.replace('_root', ''))])), top, passes }
 }
 const all = {}, rows = []
 const build = (what, keep) => {
@@ -28,6 +33,7 @@ const build = (what, keep) => {
 	if (keep) for (const c of crates) all[c.crate] = c
 	console.log(`\n${what}: ${s.toFixed(1)} s, ${crates.length} crates`)
 	for (const c of crates) console.log(`  ${c.crate} ${c.took} s: ${Object.keys(wanted).map((k) => `${k} ${c[k]} of ${all[c.crate]?.[k]}`).join(', ')}`)
+	const big = crates.find((c) => c.crate === 'engine-test'); if (big) console.log(`  steps: ${big.passes.join(', ')}\n  most time: ${big.top.join(' | ')}`)
 	const sum = (k) => `${crates.reduce((a, c) => a + c[k], 0)} of ${Object.values(all).reduce((a, c) => a + c[k], 0)}`
 	rows.push(`${what}: ${s.toFixed(1)} s | ${crates.length} of ${Object.keys(all).length} crates | ${Object.keys(wanted).map((k) => `${k} ${sum(k)}`).join(' | ')}`)
 }

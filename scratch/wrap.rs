@@ -9,10 +9,16 @@ fn main() {
     let full = format!("{name}{}", if args.iter().any(|a| a == "--test") { "-test" } else { "" });
     let dir = format!("{prof}/{full}");
     fs::create_dir_all(&dir).unwrap();
-    c.arg(format!("-Zself-profile={dir}")).env("RUSTC_BOOTSTRAP", "1");
+    c.arg(format!("-Zself-profile={dir}")).arg("-Ztime-passes").env("RUSTC_BOOTSTRAP", "1");
+    c.args(env::var("MORE").unwrap_or_default().split_whitespace()).stderr(std::process::Stdio::piped());
     if name == "engine" { c.args(["-Zunstable-options", "--jobs-frontend=4"]); }
     let start = Instant::now();
-    let code = c.status().unwrap().code().unwrap_or(1);
+    let mut child = c.spawn().unwrap();
+    let mut passes = fs::File::create(format!("{dir}/passes")).unwrap();
+    for line in std::io::BufRead::lines(std::io::BufReader::new(child.stderr.take().unwrap())).map_while(Result::ok) {
+        if line.starts_with("time:") { writeln!(passes, "{line}").unwrap() } else { eprintln!("{line}") }
+    }
+    let code = child.wait().unwrap().code().unwrap_or(1);
     writeln!(fs::OpenOptions::new().create(true).append(true).open(format!("{prof}/log")).unwrap(), "{full} {:.1}", start.elapsed().as_secs_f32()).unwrap();
     exit(code)
 }
