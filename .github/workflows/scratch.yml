@@ -17,9 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: ['line', 'type', 'lib', 'line']
-        include:
-          - { what: 'line,type,lib', plan: plan-names.json }
+        what: ['line', 'lib', 'test', 'lib']
     env:
       EXP_WHAT: ${{ matrix.what }}
       EXP_PLAN: ${{ matrix.plan || 'plan.json' }}
