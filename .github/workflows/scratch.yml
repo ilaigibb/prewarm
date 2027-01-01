@@ -1,18 +1,32 @@
-name: Scratch, our own rustc
+name: Scratch, faster rustc
 on:
   push:
-    branches: [scratch/rustc-build]
+    branches: [scratch/fast-build]
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: scratch-rustc-build
-  cancel-in-progress: true
+  group: scratch-fast-build-${{ github.sha }}
 defaults:
   run:
     shell: bash
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      variants: ${{ steps.list.outputs.variants }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - id: list
+        run: echo "variants=$(jq -c . scratch/build.json)" >> "$GITHUB_OUTPUT"
   build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJson(needs.plan.outputs.variants) }}
     runs-on: windows-latest
     timeout-minutes: 350
     steps:
@@ -23,7 +37,6 @@ jobs:
         shell: pwsh
       - name: Get rustc 1.99.1 and the official optimisation profile
         run: |
-          zstd --version && mkdir C:/try && echo a > C:/try/a && tar --format=posix -C C:/try -cf - . | zstd -3 -T0 > C:/try.tar.zst && ls -la C:/*.zst && rm C:/try.tar.zst
           git config --global core.autocrlf false
           git config --global core.longpaths true
           git clone -q --depth 1 --branch 1.99.1 https://github.com/rust-lang/rust C:/r &
@@ -34,7 +47,7 @@ jobs:
           cd C:/r
           # Old times, so a build folder from an earlier run is still good for files nobody patched.
           git ls-files -z | xargs -0 touch -d 2020-01-01
-          for p in "$GITHUB_WORKSPACE"/scratch/patches/*.diff; do [ -f "$p" ] && git apply --verbose "$p"; done
+          git apply --verbose "$GITHUB_WORKSPACE/scratch/patches/${{ matrix.variant }}.diff"
           git diff --stat
           sys=$(cygpath -m "$(rustc +1.99.1 --print sysroot)")
           # The official build is made by Cargo 1.98.0 and labels its crates "stable". Both go into the crate IDs.
@@ -64,13 +77,6 @@ jobs:
           use = "C:/pgo/rustc-pgo.profdata"
           T
           cat bootstrap.toml
-      - name: Do the official speed profile's names fit
-        run: |
-          cd C:/r && env -u GITHUB_ACTIONS -u CI python x.py build compiler/rustc_span --stage 1
-          lib=$(find build -name 'librustc_span-*.rlib' | head -1); ls -la "$lib"
-          grep -aoE 'Cs[0-9A-Za-z]+_10rustc_(span|hash)' "$lib" | sort | uniq -c | sort -rn | head -4
-          # rustc_span itself gets another ID here, as Cargo picks other features for one crate alone.
-          grep -aqF 'Cs3dJzF6GcvRl_10rustc_hash' "$lib" || { echo 'the IDs are not the official ones'; exit 1; }
       - name: Build it
         run: |
           cd C:/r && env -u GITHUB_ACTIONS -u CI python x.py build compiler --stage 1
@@ -81,16 +87,9 @@ jobs:
           cd C:/r/build/x86_64-pc-windows-msvc && ls && ls -la stage1/bin
           mkdir C:/out && cp stage1/bin/rustc.exe stage1/bin/*.dll stage1/bin/rustc_driver-*.pdb C:/out/
           tar -C C:/out -cf - . | zstd -3 -T0 > C:/rustc.tar.zst
-          cd C:/r && du -sh build && tar --format=posix --exclude='ci-llvm' -cf - build | zstd -3 -T0 > C:/build.tar.zst; ls -la C:/*.zst
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rustc
+          name: rustc-${{ matrix.variant }}
           path: C:/rustc.tar.zst
           compression-level: 0
           retention-days: 30
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: build-folder
-          path: C:/build.tar.zst
-          compression-level: 0
-          retention-days: 7

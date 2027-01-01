@@ -1,5 +1,5 @@
 diff --git a/compiler/rustc_codegen_ssa/src/base.rs b/compiler/rustc_codegen_ssa/src/base.rs
-index 0468e3d..3482c4e 100644
+index 0468e3de..3482c4e6 100644
 --- a/compiler/rustc_codegen_ssa/src/base.rs
 +++ b/compiler/rustc_codegen_ssa/src/base.rs
 @@ -51,7 +51,7 @@
@@ -74,7 +74,7 @@ index 0468e3d..3482c4e 100644
                  // This will unwind if there are errors, which triggers our `AbortCodegenOnDrop`
 diff --git a/compiler/rustc_codegen_ssa/src/give_back.rs b/compiler/rustc_codegen_ssa/src/give_back.rs
 new file mode 100644
-index 0000000..20d0d60
+index 00000000..20d0d60d
 --- /dev/null
 +++ b/compiler/rustc_codegen_ssa/src/give_back.rs
 @@ -0,0 +1,135 @@
@@ -214,7 +214,7 @@ index 0000000..20d0d60
 +    body.mentioned_items = None;
 +}
 diff --git a/compiler/rustc_codegen_ssa/src/lib.rs b/compiler/rustc_codegen_ssa/src/lib.rs
-index d62c5c7..e654c3a 100644
+index d62c5c71..e654c3a3 100644
 --- a/compiler/rustc_codegen_ssa/src/lib.rs
 +++ b/compiler/rustc_codegen_ssa/src/lib.rs
 @@ -49,6 +49,7 @@
@@ -226,7 +226,7 @@ index d62c5c7..e654c3a 100644
  pub mod mir;
  pub mod mono_item;
 diff --git a/compiler/rustc_data_structures/src/memmap.rs b/compiler/rustc_data_structures/src/memmap.rs
-index d64a586..e88c482 100644
+index d64a5862..e88c4821 100644
 --- a/compiler/rustc_data_structures/src/memmap.rs
 +++ b/compiler/rustc_data_structures/src/memmap.rs
 @@ -24,7 +24,14 @@ pub unsafe fn map(file: File) -> io::Result<Self> {
@@ -244,8 +244,21 @@ index d64a586..e88c482 100644
          unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file).map(Mmap) }
      }
  }
+diff --git a/compiler/rustc_incremental/src/lib.rs b/compiler/rustc_incremental/src/lib.rs
+index 83646cb0..fcd913c4 100644
+--- a/compiler/rustc_incremental/src/lib.rs
++++ b/compiler/rustc_incremental/src/lib.rs
+@@ -11,7 +11,7 @@
+ 
+ pub use persist::{
+     copy_cgu_workproduct_to_incr_comp_cache_dir, finalize_session_directory, in_incr_comp_dir_sess,
+-    load_query_result_cache, save_work_product_index, setup_dep_graph,
++    load_query_result_cache, save_mir, save_work_product_index, setup_dep_graph,
+ };
+ use rustc_middle::util::Providers;
+ 
 diff --git a/compiler/rustc_incremental/src/persist/file_format.rs b/compiler/rustc_incremental/src/persist/file_format.rs
-index 853a5c9..491f3c5 100644
+index 853a5c9b..491f3c58 100644
 --- a/compiler/rustc_incremental/src/persist/file_format.rs
 +++ b/compiler/rustc_incremental/src/persist/file_format.rs
 @@ -43,6 +43,23 @@ pub(crate) fn save_in<F>(sess: &Session, path_buf: PathBuf, name: &str, encode:
@@ -315,7 +328,7 @@ index 853a5c9..491f3c5 100644
  
  pub(crate) struct OpenFile {
 diff --git a/compiler/rustc_incremental/src/persist/fs.rs b/compiler/rustc_incremental/src/persist/fs.rs
-index de543ef..6bd418a 100644
+index de543ef0..6bd418a5 100644
 --- a/compiler/rustc_incremental/src/persist/fs.rs
 +++ b/compiler/rustc_incremental/src/persist/fs.rs
 @@ -130,6 +130,7 @@
@@ -339,7 +352,7 @@ index de543ef..6bd418a 100644
  fn lock_file_path(session_dir: &Path) -> PathBuf {
      let crate_dir = session_dir.parent().unwrap();
 diff --git a/compiler/rustc_incremental/src/persist/mod.rs b/compiler/rustc_incremental/src/persist/mod.rs
-index 7d486cc..3d67a07 100644
+index 7d486cc3..3d67a07d 100644
 --- a/compiler/rustc_incremental/src/persist/mod.rs
 +++ b/compiler/rustc_incremental/src/persist/mod.rs
 @@ -13,5 +13,5 @@
@@ -350,7 +363,7 @@ index 7d486cc..3d67a07 100644
 +pub use save::{save_mir, save_work_product_index};
  pub use work_product::copy_cgu_workproduct_to_incr_comp_cache_dir;
 diff --git a/compiler/rustc_incremental/src/persist/save.rs b/compiler/rustc_incremental/src/persist/save.rs
-index 12f674f..4bdfb10 100644
+index 12f674fe..4bdfb101 100644
 --- a/compiler/rustc_incremental/src/persist/save.rs
 +++ b/compiler/rustc_incremental/src/persist/save.rs
 @@ -31,6 +31,7 @@ pub(crate) fn save_dep_graph(tcx: TyCtxt<'_>) {
@@ -410,7 +423,7 @@ index 12f674f..4bdfb10 100644
  pub fn save_work_product_index(
      sess: &Session,
 diff --git a/compiler/rustc_middle/src/hooks/mod.rs b/compiler/rustc_middle/src/hooks/mod.rs
-index c70ceef..05a69fb 100644
+index c70ceef1..05a69fb6 100644
 --- a/compiler/rustc_middle/src/hooks/mod.rs
 +++ b/compiler/rustc_middle/src/hooks/mod.rs
 @@ -113,6 +113,9 @@ fn clone(&self) -> Self { *self }
@@ -424,7 +437,7 @@ index c70ceef..05a69fb 100644
  
  #[cold]
 diff --git a/compiler/rustc_middle/src/query/caches.rs b/compiler/rustc_middle/src/query/caches.rs
-index 665d4f4..05048d6 100644
+index 665d4f4d..05048d61 100644
 --- a/compiler/rustc_middle/src/query/caches.rs
 +++ b/compiler/rustc_middle/src/query/caches.rs
 @@ -50,6 +50,15 @@ fn default() -> Self {
@@ -444,7 +457,7 @@ index 665d4f4..05048d6 100644
  where
      K: QueryKey,
 diff --git a/compiler/rustc_middle/src/query/on_disk_cache.rs b/compiler/rustc_middle/src/query/on_disk_cache.rs
-index 1dd510d..cc1b0a0 100644
+index 1dd510da..cc1b0a0b 100644
 --- a/compiler/rustc_middle/src/query/on_disk_cache.rs
 +++ b/compiler/rustc_middle/src/query/on_disk_cache.rs
 @@ -4,12 +4,13 @@
@@ -587,7 +600,7 @@ index 1dd510d..cc1b0a0 100644
  
          self.query_values_index.push((index, AbsoluteBytePos::new(self.position())));
 diff --git a/compiler/rustc_middle/src/query/plumbing.rs b/compiler/rustc_middle/src/query/plumbing.rs
-index 2e121f0..cd7d728 100644
+index 2e121f02..cd7d728e 100644
 --- a/compiler/rustc_middle/src/query/plumbing.rs
 +++ b/compiler/rustc_middle/src/query/plumbing.rs
 @@ -13,7 +13,7 @@
@@ -610,7 +623,7 @@ index 2e121f0..cd7d728 100644
      pub extern_providers: ExternProviders,
  
 diff --git a/compiler/rustc_middle/src/traits/cache.rs b/compiler/rustc_middle/src/traits/cache.rs
-index 9391764..e72179e 100644
+index 9391764b..e72179e3 100644
 --- a/compiler/rustc_middle/src/traits/cache.rs
 +++ b/compiler/rustc_middle/src/traits/cache.rs
 @@ -29,6 +29,10 @@ pub fn get<'tcx>(&self, key: &Key, tcx: TyCtxt<'tcx>) -> Option<Value> {
@@ -625,7 +638,7 @@ index 9391764..e72179e 100644
          self.hashmap.borrow_mut().insert(key, WithDepNode::new(dep_node, value));
      }
 diff --git a/compiler/rustc_query_impl/src/incremental.rs b/compiler/rustc_query_impl/src/incremental.rs
-index 341c9f5..5edf0c6 100644
+index 341c9f5e..5edf0c66 100644
 --- a/compiler/rustc_query_impl/src/incremental.rs
 +++ b/compiler/rustc_query_impl/src/incremental.rs
 @@ -25,6 +25,10 @@ pub(crate) fn encode_query_values<'tcx>(tcx: TyCtxt<'tcx>, encoder: &mut CacheEn
@@ -640,7 +653,7 @@ index 341c9f5..5edf0c6 100644
      tcx: TyCtxt<'tcx>,
      query: &'tcx QueryVTable<'tcx, C>,
 diff --git a/compiler/rustc_query_impl/src/lib.rs b/compiler/rustc_query_impl/src/lib.rs
-index 259810b..51e2d9c 100644
+index 259810b5..51e2d9c1 100644
 --- a/compiler/rustc_query_impl/src/lib.rs
 +++ b/compiler/rustc_query_impl/src/lib.rs
 @@ -37,6 +37,7 @@ pub fn query_system<'tcx>(
