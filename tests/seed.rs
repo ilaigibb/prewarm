@@ -436,6 +436,36 @@ fn a_crate_a_branch_changed_and_compiled_stays_compiled() {
     );
 }
 
+#[test]
+fn a_checkout_that_lacks_what_is_ready_here_does_not_hide_the_next_one() {
+    let scratch = Scratch::new();
+    let (main, tree) = layers(&scratch);
+    write(tree.join("a/src/lib.rs"), &says("own"));
+    git(&tree, "commit -q -a -m own");
+    prewarm(&tree, "cargo build");
+    for name in ["b", "c", "d", "e", "f", "g", "h"] {
+        write(main.join(name).join("src/lib.rs"), &says("new"));
+    }
+    move_main(&main);
+    prewarm(&main, "cargo build");
+    git(&tree, "merge -q main -m merge");
+    // The main checkout leaves only `a` and `app`, but `a` is ready here. This one leaves three.
+    let next = worktree(&scratch, &main, "next");
+    git(&next, "reset -q --hard worktrees/tree/HEAD");
+    for name in ["b", "c"] {
+        write(next.join(name).join("src/lib.rs"), &says("other"));
+    }
+    prewarm(&next, "cargo build");
+
+    let (said, compiled) = prewarm(&tree, "cargo build");
+    assert!(said.contains(&format!("started this build from {}", next.display())), "{said}");
+    assert_eq!(compiled, crates(&["app", "b", "c"]));
+    assert_eq!(
+        runs(tree.join("target/debug/app")),
+        "own-base new-base new-base new-base new-base new-base new-base new-base"
+    );
+}
+
 /// A copy gives files the times of another checkout. Cargo would then find that nothing changed since
 /// it built in a folder that prewarm does not replace, and keep a program of the old code.
 #[test]
