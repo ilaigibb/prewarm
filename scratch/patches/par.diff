@@ -1,3 +1,50 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index c91d3792..29c0c32f 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2345,6 +2345,16 @@ version = "0.2.15"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f9fbbcab51052fe104eb5e5d351cf728d30a5be1fe14d9be8a3b097481fb97de"
+ 
++[[package]]
++name = "libmimalloc-sys"
++version = "3.7.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0c332fe7553efa50a4235f786c4d1c4f84c7d22ad125e0d5eeaaaf2bea28bbd2"
++dependencies = [
++ "cc",
++ "rustversion",
++]
++
+ [[package]]
+ name = "libredox"
+ version = "0.1.10"
+@@ -2508,6 +2518,16 @@ dependencies = [
+  "libc",
+ ]
+ 
++[[package]]
++name = "mimalloc"
++version = "3.7.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e946aba5f3f43cc5637f603fb533f7506a17908d3a0a23a9c034892fb6602217"
++dependencies = [
++ "libmimalloc-sys",
++ "rustversion",
++]
++
+ [[package]]
+ name = "minifier"
+ version = "0.4.0"
+@@ -3967,6 +3987,8 @@ dependencies = [
+  "ctrlc",
+  "jiff",
+  "libc",
++ "libmimalloc-sys",
++ "mimalloc",
+  "rustc_abi",
+  "rustc_ast",
+  "rustc_ast_pretty",
 diff --git a/compiler/rustc_codegen_ssa/src/back/write.rs b/compiler/rustc_codegen_ssa/src/back/write.rs
 index 2eaceb68..70171eb5 100644
 --- a/compiler/rustc_codegen_ssa/src/back/write.rs
@@ -929,3 +976,20 @@ index 259810b5..51e2d9c1 100644
      providers.hooks.encode_query_values = incremental::encode_query_values;
 +    providers.hooks.encode_optimized_mir = incremental::encode_optimized_mir;
  }
+diff --git a/compiler/rustc_session/src/config.rs b/compiler/rustc_session/src/config.rs
+index efbffa8c..397cadbf 100644
+--- a/compiler/rustc_session/src/config.rs
++++ b/compiler/rustc_session/src/config.rs
+@@ -1731,7 +1731,11 @@ fn parse_jobs_all(
+                 check_upper_limit(frontend, opt_name);
+                 frontend
+             }
+-            None => jobs.flatten(),
++            // Lets every crate use the parallel frontend without an unstable flag.
++            None => jobs.flatten().or_else(|| {
++                let threads = std::env::var("RUSTC_FRONT_JOBS").ok()?.parse().ok()?;
++                NonZero::new(threads).filter(|&threads: &NonZero<usize>| threads.get() > 1)
++            }),
+         },
+     };
+     let backend = match matches.opt_str("jobs-backend") {
