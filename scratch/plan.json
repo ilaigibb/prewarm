@@ -1,9 +1,9 @@
 {
-	"builds": {},
-	"rounds": 2,
+	"builds": { "base": "53173819700" },
+	"rounds": 1,
 	"variants": {
 		"official": {},
-		"passes": { "flags": ["-Ztime-passes"] },
-		"one front thread": { "front": 1, "flags": ["-Ztime-passes"] }
+		"ours": { "build": "base" },
+		"memory": { "build": "base", "env": { "RUSTC_MEM_MAP": "1", "RUSTC_MEM_MIR": "1", "RUSTC_MEM_ORDER": "1", "RUSTC_MEM_CHECK": "1" } }
 	}
 }
