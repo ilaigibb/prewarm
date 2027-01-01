@@ -37,20 +37,21 @@ const build = () => {
 	// The first build after new contracts only generates them, and fails.
 	do { r = cargo(); tries++ } while (r.status !== 0 && tries < 3)
 	const s = (performance.now() - start) / 1000
-	const log = fs.existsSync(path.join(prof, 'log')) ? [...new Map(fs.readFileSync(path.join(prof, 'log'), 'utf8').trim().split('\n').map((l) => l.split(' ')))] : []
-	return { s, tries, ok: r.status === 0, said: r.stderr.slice(-1500), crates: r.status === 0 ? log.map(([crate, took]) => ({ crate, took: Number(took), ...count(crate) })) : [] }
+	const log = fs.existsSync(path.join(prof, 'log')) ? [...new Map(fs.readFileSync(path.join(prof, 'log'), 'utf8').trim().split('\n').map((l) => [l.split(' ')[0], l.split(' ').slice(1)]))] : []
+	return { s, tries, ok: r.status === 0, said: r.stderr.slice(-1500), crates: r.status === 0 ? log.map(([crate, [took, ram, commit]]) => ({ crate, took: Number(took), ram, commit, ...count(crate) })) : [] }
 }
 const all = {}, rows = []
 for (const { from, to, kind, what, lines } of group) {
 	try {
 		go(from); const before = build(); if (!before.ok) { console.log('does not compile before:', what, before.said); continue }
+		if (rows.length === 0 && !all.first) { const e = before.crates.find((c) => c.crate === 'engine-test'); all.first = e; console.log(`FULL: ${before.s.toFixed(1)} s, engine ${e.took} s, ${e.parts} parts, ${e.ram} MB RAM, ${e.commit} MB reserved | ${before.crates.map((c) => `${c.crate} ${c.took} s ${c.parts}`).join(', ')}\n  steps: ${e.passes.join(', ')}`) }
 		for (const c of before.crates) if (!all[c.crate] || c.checked > all[c.crate].checked) all[c.crate] = c
 		go(to); const b = build(); if (!b.ok) { console.log('does not compile:', what, b.said); continue }
 		const engine = b.crates.find((c) => c.crate === 'engine-test'), full = all['engine-test']
 		console.log(`\n${kind}: ${what} (${lines} lines): ${b.s.toFixed(1)} s, ${b.tries} tries`)
 		for (const c of b.crates) console.log(`  ${c.crate} ${c.took} s: checked ${c.checked}, borrows ${c.borrows}, parts ${c.parts}`)
 		if (engine) console.log(`  steps: ${engine.passes.join(', ')}\n  most time: ${engine.top.join(' | ')}`)
-		rows.push([kind, lines, b.s.toFixed(1) + ' s', b.crates.length + ' crates', engine ? `engine ${engine.took} s, checked ${engine.checked} of ${full.checked}, parts ${engine.parts} of ${full.parts}` : 'engine not compiled', what].join(' | '))
+		rows.push([kind, lines, b.s.toFixed(1) + ' s', b.crates.length + ' crates', engine ? `engine ${engine.took} s, checked ${engine.checked} of ${full.checked}, parts ${engine.parts} of ${full.parts}, ${engine.ram} MB RAM, ${engine.commit} MB reserved` : 'engine not compiled', what].join(' | '))
 	} catch (error) { console.log('failed:', what, String(error).slice(0, 1500)) }
 }
 console.log('\nSummary'); for (const r of rows) console.log(r)

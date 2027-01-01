@@ -1,5 +1,10 @@
 //! RUSTC_WRAPPER: profiles each of our crates, into PROF/<crate>[-test], and logs how long rustc took.
 use std::{env, fs, io::Write, process::{Command, exit}, time::Instant};
+#[repr(C)]
+#[derive(Default)]
+struct Memory { size: u32, faults: u32, peak_ram: usize, ram: usize, a: usize, b: usize, c: usize, d: usize, commit: usize, peak_commit: usize }
+#[link(name = "kernel32")]
+unsafe extern "system" { fn K32GetProcessMemoryInfo(process: *mut std::ffi::c_void, memory: *mut Memory, size: u32) -> i32; }
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let name = args.iter().position(|a| a == "--crate-name").map(|i| args[i + 1].clone()).unwrap_or_default();
@@ -19,6 +24,8 @@ fn main() {
         if line.starts_with("time:") { writeln!(passes, "{line}").unwrap() } else { eprintln!("{line}") }
     }
     let code = child.wait().unwrap().code().unwrap_or(1);
-    writeln!(fs::OpenOptions::new().create(true).append(true).open(format!("{prof}/log")).unwrap(), "{full} {:.1}", start.elapsed().as_secs_f32()).unwrap();
+    let mut memory = Memory::default();
+    unsafe { K32GetProcessMemoryInfo(std::os::windows::io::AsRawHandle::as_raw_handle(&child), &mut memory, size_of::<Memory>() as u32) };
+    writeln!(fs::OpenOptions::new().create(true).append(true).open(format!("{prof}/log")).unwrap(), "{full} {:.1} {} {}", start.elapsed().as_secs_f32(), memory.peak_ram >> 20, memory.peak_commit >> 20).unwrap();
     exit(code)
 }
