@@ -43,7 +43,7 @@ fn replay(given: &[String]) {
     let status = child.wait().unwrap(); let total = t.elapsed().as_secs_f32();
     let mut m = Mem { cb: size_of::<Mem>() as u32, ..Default::default() }; let (mut a, mut b, mut kernel, mut user) = (0, 0, 0, 0);
     unsafe { K32GetProcessMemoryInfo(child.as_raw_handle() as _, &mut m, m.cb); GetProcessTimes(child.as_raw_handle() as _, &mut a, &mut b, &mut kernel, &mut user) };
-    println!("{{\"front\":{front:.1},\"total\":{total:.2},\"cpu\":{:.1},\"commit\":{:.3},\"ram\":{:.3},\"ok\":{}}}", (kernel + user) as f64 / 1e7, m.peak_page as f64 / 1e9, m.peak_ws as f64 / 1e9, status.success());
+    println!("{{\"front\":{front:.1},\"total\":{total:.2},\"cpu\":{:.1},\"kernel\":{:.1},\"commit\":{:.3},\"ram\":{:.3},\"ok\":{}}}", (kernel + user) as f64 / 1e7, kernel as f64 / 1e7, m.peak_page as f64 / 1e9, m.peak_ws as f64 / 1e9, status.success());
     if let Ok(file) = env::var("EXP_SAID") { fs::write(file, said.join("\n")).unwrap() }
     if !status.success() { eprintln!("FAILED\n{}", said.join("\n").chars().take(4000).collect::<String>()) }
     exit(status.code().unwrap_or(1));

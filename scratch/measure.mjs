@@ -28,7 +28,7 @@ const compile = (name, unit, what, round, clean) => {
 	const m = JSON.parse(r.stdout.trim().split('\n').at(-1))
 	if (!m.ok) console.log(r.stderr)
 	results.push({ name, what, round, ...m })
-	console.log(`${what}, round ${round}, ${name}: ${m.total} s (front ${m.front}), ${m.cpu} s of CPU, ${m.ram} GB of RAM, ${m.commit} GB committed${m.ok ? '' : ' FAILED'}`)
+	console.log(`${what}, round ${round}, ${name}: ${m.total} s (front ${m.front}), ${m.cpu} s of CPU (${m.kernel} in Windows), ${m.ram} GB of RAM, ${m.commit} GB committed${m.ok ? '' : ' FAILED'}`)
 }
 const inTurns = (n) => names.map((_, i) => names[(i + n) % names.length]), want = (w) => process.env.EXP_WHAT.split(',').includes(w)
 const line = (n) => { const s = fs.readFileSync(rust, 'utf8'); fs.writeFileSync(rust, s.replace('-> ServerStatus {\n', `-> ServerStatus {\n    std::hint::black_box(${n}u32);\n`)) }
@@ -36,14 +36,14 @@ const type = (n) => fs.appendFileSync(rust, `\n#[derive(Clone, Debug, PartialEq)
 compile(names[0], 'lib', 'warm up', 0, true)
 for (let round = 1; round <= plan.rounds; round++) {
 	if (want('lib')) for (const n of inTurns(round)) compile(n, 'lib', 'full lib', round, true)
-	if (want('test')) for (const n of inTurns(round + 1)) compile(n, 'test', 'full test', round, true)
+	if (want('test') || (round === 1 && (want('line') || want('type')))) for (const n of inTurns(round + 1)) compile(n, 'test', 'full test', round, true)
 	if (want('line')) { line(round); for (const n of inTurns(round)) compile(n, 'test', 'line', round, false) }
 	if (want('type')) { type(round); for (const n of inTurns(round + 1)) compile(n, 'test', 'type', round, false) }
 }
 const mid = (l) => l.sort((a, b) => a - b)[l.length >> 1]
-console.log('\nMedians: seconds | front | CPU | RAM GB | commit GB, and against the first')
+console.log('\nMedians: seconds | front | CPU | kernel | RAM GB | commit GB, and against the first')
 for (const what of new Set(results.map((r) => r.what))) {
-	const of = (n) => { const o = results.filter((r) => r.what === what && r.name === n); return ['total', 'front', 'cpu', 'ram', 'commit'].map((k) => mid(o.map((r) => r[k]))) }
+	const of = (n) => { const o = results.filter((r) => r.what === what && r.name === n); return ['total', 'front', 'cpu', 'kernel', 'ram', 'commit'].map((k) => mid(o.map((r) => r[k]))) }
 	if (what === 'warm up') continue
 	const first = of(names[0])
 	for (const n of names) console.log(`${what}, ${n}: ${of(n).map((v, i) => `${v.toFixed(2)} (${((v / first[i] - 1) * 100).toFixed(1)}%)`).join(' | ')}`)

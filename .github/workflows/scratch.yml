@@ -1,13 +1,12 @@
-name: Scratch, measure our rustc
+name: Scratch, measure faster rustc
 on:
   push:
-    branches: [scratch/rustc-measure]
+    branches: [scratch/fast-measure]
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: scratch-rustc-measure
-  cancel-in-progress: true
+  group: scratch-fast-measure-${{ github.sha }}
 defaults:
   run:
     shell: bash
@@ -18,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: ['lib', 'test,line,type']
+        what: ['lib', 'test', 'line,type']
     env:
       EXP_WHAT: ${{ matrix.what }}
     steps:
@@ -45,7 +44,7 @@ jobs:
           official=$(cygpath -u "$(rustc --print sysroot)")
           node -p "Object.entries(require('./experiment/scratch/plan.json').builds).map((b) => b.join(' ')).join('\n')" | tr -d '\r' | while read -r name id; do
             mkdir -p /c/c/$name /c/dl/$name && cp -r "$official/." /c/c/$name/ && rm /c/c/$name/bin/rustc.exe /c/c/$name/bin/rustc_driver-*.dll
-            gh run download "$id" -R "$GITHUB_REPOSITORY" -n rustc -D C:/dl/$name < /dev/null
+            gh run download "$id" -R "$GITHUB_REPOSITORY" -n rustc-$name -D C:/dl/$name < /dev/null
             zstd -dc /c/dl/$name/rustc.tar.zst | tar xf - -C /c/c/$name/bin
             /c/c/$name/bin/rustc -vV && ls -la /c/c/$name/bin/*.dll
           done
@@ -54,6 +53,6 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !cancelled() }}
         with:
-          name: logs-${{ matrix.what == 'lib' && 'lib' || 'test' }}
+          name: logs-${{ strategy.job-index }}
           path: ${{ runner.temp }}/logs
           retention-days: 30
