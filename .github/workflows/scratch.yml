@@ -39,8 +39,10 @@ jobs:
       - name: Build what engine needs, and the profiling driver
         run: |
           export RUSTUP_TOOLCHAIN=1.99.1
-          (unset RUSTC_WRAPPER; cd experiment/scratch/heap && RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C link-args=-Wl,-rpath,$(rustc --print sysroot)/lib" cargo build --release --target-dir /tmp/heap-target) > /tmp/heap-build.txt 2>&1 &
-          driver=$!
+          (cd experiment/scratch/heap && RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C link-args=-Wl,-rpath,$(rustc --print sysroot)/lib" cargo build --release --target-dir /tmp/heap-target)
+          mkdir -p /tmp/try && echo 'pub fn a() {}' > /tmp/try/a.rs
+          HEAP_DIR=/tmp/try MALLOC_CONF=prof:true,prof_active:true,lg_prof_sample:18 /tmp/heap-target/release/heap-rustc --crate-type lib --out-dir /tmp/try /tmp/try/a.rs
+          grep -v ' 0 0 0' /tmp/try/live.txt | head -3 | grep . || { echo 'jemalloc is not in use'; exit 1; }
           export RUSTC_WRAPPER=$PWD/experiment/scratch/save.sh CARGO_INCREMENTAL=1 CARGO_TARGET_DIR=/tmp/t SQLX_OFFLINE=true
           # The first build of a fresh checkout only generates the contracts, and fails.
           cargo build --locked --package engine --no-default-features --lib > /tmp/first.txt 2>&1 || grep -m1 'Fix: build again' /tmp/first.txt
@@ -48,7 +50,6 @@ jobs:
           cargo build --locked --package engine --no-default-features --lib 2>&1 | tail -5
           unset RUSTC_WRAPPER
           test -f /tmp/exp/lib.sh && test -f /tmp/exp/test.sh
-          wait $driver || { tail -40 /tmp/heap-build.txt; exit 1; }
           ls -la /tmp/exp; df -h /tmp; free -m
       - name: Replay
         run: |
@@ -60,10 +61,10 @@ jobs:
           RUSTC_BIN=$off $r lib stats -Zmeta-stats -Zinput-stats -Zincremental-info -Zquery-dep-graph || true
           for d in /tmp/exp/out/*-heap*; do node experiment/scratch/symbols.mjs $d || true; done
       - if: ${{ !cancelled() }}
-        run: cd /tmp/exp/out && tar caf /tmp/heap.tar.zst . && ls -la /tmp/heap.tar.zst
+        run: cd /tmp/exp/out && tar caf /tmp/heap.tar.gz . && ls -la /tmp/heap.tar.gz
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: heap
-          path: /tmp/heap.tar.zst
+          path: /tmp/heap.tar.gz
           retention-days: 14
