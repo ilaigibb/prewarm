@@ -8,7 +8,7 @@ use std::{
     process::{Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
     thread,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 /// A folder for one test, removed when it passes.
@@ -60,7 +60,13 @@ pub fn git(folder: &Path, args: &str) {
 pub fn program(name: &str, folder: &Path) -> Command {
     let mut command = Command::new(name);
     command.current_dir(folder).env_remove("CI").stdin(Stdio::null());
-    for name in ["CARGO_TARGET_DIR", "RUSTC_WRAPPER", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
+    for name in [
+        "CARGO_TARGET_DIR",
+        "RUSTC_WRAPPER",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "PREWARM_GATE",
+    ] {
         command.env_remove(name);
     }
     command
@@ -74,6 +80,14 @@ pub fn prewarm(folder: &Path, args: &str) -> (String, BTreeSet<String>) {
     assert!(output.status.success(), "prewarm {args}: {said}");
     let compiled = compiled(&said);
     (said, compiled)
+}
+
+pub fn until(what: &str, done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(120), "still waiting for {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The crates that Cargo said it compiled or checked.

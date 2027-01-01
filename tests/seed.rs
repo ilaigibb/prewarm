@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
 use common::*;
@@ -251,14 +251,6 @@ fn main() {
     }
 }
 "#;
-
-fn until(what: &str, done: impl Fn() -> bool) {
-    let started = Instant::now();
-    while !done() {
-        assert!(started.elapsed() < Duration::from_secs(120), "still waiting for {what}");
-        thread::sleep(Duration::from_millis(20));
-    }
-}
 
 /// Copying relies on it: without this lock, a copy could hold half-written files. Versions of Cargo
 /// differ in which files they lock, and how.

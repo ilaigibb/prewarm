@@ -13,7 +13,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::checkout::{Checkout, path};
+use crate::{
+    checkout::{Checkout, path},
+    gate,
+};
 
 /// For the folder rustc runs in. The flag is unstable, so it needs `RUSTC_BOOTSTRAP`. That is set
 /// for these compiles alone: a crate or build script that sees it takes the compiler for a nightly.
@@ -52,6 +55,8 @@ pub fn compile(args: &[OsString]) -> ExitCode {
             rustc.args(&args[1..]);
         }
     }
+    let names: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into()).collect();
+    let _turn = gate::turn(&names, &mut rustc);
     match rustc.status() {
         Ok(status) => status
             .code()

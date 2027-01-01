@@ -25,6 +25,16 @@ It copies nothing into a worktree where Cargo also built in another folder, such
 
 `prewarm help` lists them. `prewarm cargo <args...>` works in any repository. `build`, `test` and `check` also share crates with your programs, which needs settings.
 
+## Huge crates
+
+Several large compiles at once can need more memory than there is, and then each takes many times as long. Set `PREWARM_GATE` to a folder that every build on the computer shares, and put a `gate.json` in it:
+
+```json
+{ "limit": 5000, "crates": { "engine": 3700, "engine test": 4800, "app check": 2000 } }
+```
+
+The crates it names wait for each other, over all checkouts and builds, so that those that compile together need at most `limit` MB. One alone may always compile. Names have `_` for `-`, then ` test` for a crate's tests, then ` check` when no machine code is made. Any other crate never waits, and takes the job of one that does.
+
 ## Settings
 
 `prewarm.toml`, at the top of the repository. Everything is optional.

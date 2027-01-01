@@ -6,6 +6,7 @@ mod commands;
 mod config;
 mod crates;
 mod download;
+mod gate;
 mod programs;
 mod rewrite;
 mod seed;
