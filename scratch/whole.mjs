@@ -20,12 +20,13 @@ if (p.from) must('git', ['clone', '-q', '--depth', '1', '--branch', p.from[1], p
 fs.rmSync(path.join(dir, 'rust-toolchain.toml'), { force: true }); fs.rmSync(path.join(dir, 'rust-toolchain'), { force: true })
 must('cargo', [`+${names[0]}`, 'fetch', '--locked'], dir)
 const results = [], line = path.join(out, 'line.json')
-const run = (name, what, round, args) => {
+const run = (name, what, round, args, last = [], keep = false) => {
 	const v = plan.variants[name], target = `C:/t/${name.replaceAll(' ', '-')}`
 	fs.rmSync(line, { force: true })
-	const r = spawnSync(tool, [line, 'cargo', `+${name}`, ...args, '--locked', '--offline', ...(p.pick ?? [])], { cwd: dir, encoding: 'utf8', maxBuffer: 1e9, env: { ...process.env, CARGO_TARGET_DIR: target, ...v.env } })
+	const r = spawnSync(tool, [line, 'cargo', `+${name}`, ...args, '--locked', '--offline', ...(p.pick ?? []), ...last], { cwd: dir, encoding: 'utf8', maxBuffer: 1e9, env: { ...process.env, CARGO_TARGET_DIR: target, ...v.env } })
 	const m = JSON.parse(fs.readFileSync(line, 'utf8'))
 	if (!m.ok) console.log(r.stderr?.slice(-4000))
+	if (keep) fs.writeFileSync(path.join(out, `${what}-${round}-${name}.txt`), r.stdout + r.stderr)
 	results.push({ project, name, what, round, ...m })
 	console.log(`${what}, round ${round}, ${name}: ${m.total} s, ${m.cpu} s of CPU (${m.kernel} in Windows), ${m.ram} GB of RAM, ${m.commit} GB committed${m.ok ? '' : ' FAILED'}`)
 }
@@ -65,6 +66,15 @@ for (let round = 1; round <= (p.rounds ?? plan.rounds); round++) {
 		for (let k = 0; k < 2; k++) change(worlds, 'new function', `\nfn probe_${round}_${k}() -> usize { ${round * 10 + k} }\n#[test]\nfn probe_test_${round}_${k}() { assert!(probe_${round}_${k}() > 0); }\n`)
 		change(worlds, 'new type', `\n#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]\npub struct Probe${round} { pub a: Option<String>, pub b: Vec<u32> }\n`)
 		change(lib, 'comment at the end', `\n// ${round}\n`)
+	}
+	// Every step of the compiler with its seconds and RAM, one file per build.
+	if (want('passes')) {
+		const worlds = 'packages/engine/src/rpc/worlds.rs'
+		const all = (what) => { for (const n of inTurns(round)) run(n, what, round, ['rustc', '--profile', 'test'], ['--', '-Ztime-passes'], true) }
+		for (const n of names) if (round > 1) must('cargo', [`+${n}`, 'clean', '-p', 'engine', '--locked', '--offline', '--target-dir', `C:/t/${n}`], dir); else clean(n)
+		all('whole-crate')
+		fs.appendFileSync(path.join(dir, worlds), `\nfn probe_${round}() -> usize { ${round} }\n#[test]\nfn probe_test_${round}() { assert!(probe_${round}() > 0); }\n`); all('new-function')
+		fs.appendFileSync(path.join(dir, worlds), `\n#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]\npub struct Probe${round} { pub a: Option<String>, pub b: Vec<u32> }\n`); all('new-type')
 	}
 	if (p.release && want('release')) for (const n of inTurns(round)) { clean(n); run(n, 'release', round, ['build', '--release']) }
 }

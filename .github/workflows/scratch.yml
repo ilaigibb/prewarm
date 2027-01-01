@@ -20,7 +20,7 @@ jobs:
       max-parallel: 5
       matrix:
         include:
-          - { project: engine, what: 'engine' }
+          - { project: engine, what: 'passes' }
     env:
       EXP_PROJECT: ${{ matrix.project }}
       EXP_WHAT: ${{ matrix.what }}
