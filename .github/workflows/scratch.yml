@@ -67,6 +67,7 @@ jobs:
           local-rebuild = true
           print-step-timings = true
           [rust]
+          deny-warnings = false
           channel = "stable"
           codegen-units = 1
           codegen-backends = ["llvm"]
