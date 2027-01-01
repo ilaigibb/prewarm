@@ -1,0 +1,63 @@
+name: Scratch, rustc heap
+on:
+  push:
+    branches: [scratch/rustc-memory]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-rustc-memory
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  heap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      EXP_DIR: /tmp/exp
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: amberitedev/code
+          ref: 9c70452172beba3a8b252f72ce8240df99201684
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: experiment
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .nvmrc
+      - run: |
+          mkdir -p /tmp/exp && chmod +x experiment/scratch/*.sh
+          (sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev libseccomp-dev pkg-config libssl-dev time binutils) > /tmp/apt.txt 2>&1 &
+          (corepack enable && pnpm install --frozen-lockfile --filter . --filter '@amberite/contracts...' --filter '@rsfx/codegen...') &
+          rustup toolchain install 1.99.1 --profile minimal -c rustc-dev -c llvm-tools
+          wait
+      - name: Build what engine needs, and the profiling driver
+        run: |
+          export RUSTUP_TOOLCHAIN=1.99.1
+          (cd experiment/scratch/heap && RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C link-args=-Wl,-rpath,$(rustc --print sysroot)/lib" cargo build --release --target-dir /tmp/heap-target) > /tmp/heap-build.txt 2>&1 &
+          driver=$!
+          RUSTC_WRAPPER=$PWD/experiment/scratch/save.sh CARGO_INCREMENTAL=1 CARGO_TARGET_DIR=/tmp/t SQLX_OFFLINE=true cargo test --locked --package engine --no-default-features --lib --no-run 2>&1 | tail -30
+          wait $driver || { tail -40 /tmp/heap-build.txt; exit 1; }
+          ls -la /tmp/exp; df -h /tmp; free -m
+      - name: Replay
+        run: |
+          export RUSTUP_TOOLCHAIN=1.99.1
+          off=$(rustc --print sysroot)/bin/rustc; mine=/tmp/heap-target/release/heap-rustc; r=experiment/scratch/replay.sh
+          for what in lib test; do RUSTC_BIN=$off $r $what official -Ztime-passes; done
+          for what in lib test; do RUSTC_BIN=$mine WANT_HEAP=1 WANT_CONF=prof:true,prof_active:true,lg_prof_sample:18 $r $what heap -Ztime-passes; done
+          RUSTC_BIN=$mine WANT_HEAP=1 WANT_CONF=prof:true,prof_active:true,lg_prof_sample:18 $r test heap4 -Ztime-passes -Zunstable-options --jobs-frontend=4
+          RUSTC_BIN=$off $r lib stats -Zmeta-stats -Zinput-stats -Zincremental-info -Zquery-dep-graph || true
+          for d in /tmp/exp/out/*-heap*; do node experiment/scratch/symbols.mjs $d; done
+      - if: ${{ !cancelled() }}
+        run: cd /tmp/exp/out && tar caf /tmp/heap.tar.zst . && ls -la /tmp/heap.tar.zst
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: heap
+          path: /tmp/heap.tar.zst
+          retention-days: 14
