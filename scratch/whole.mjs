@@ -1,0 +1,49 @@
+// Whole Cargo builds of real projects with each compiler of plan.json, in turns.
+// plan.json: { builds, rounds, variants: { name: { build?, env? } } }. Without `build` it is the official compiler.
+import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
+const here = import.meta.dirname, out = path.join(process.env.RUNNER_TEMP, 'logs'), tool = path.join(process.env.RUNNER_TEMP, 'whole.exe')
+const plan = JSON.parse(fs.readFileSync(path.join(here, 'plan.json'), 'utf8')), names = Object.keys(plan.variants)
+const projects = {
+	ripgrep: { from: ['https://github.com/BurntSushi/ripgrep', '14.1.1'], edit: 'crates/core/main.rs', rounds: 3, release: true },
+	'rust-analyzer': { from: ['https://github.com/rust-lang/rust-analyzer', '2026-06-01'], edit: 'crates/hir/src/lib.rs', rounds: 1, pick: ['-p', 'rust-analyzer'] },
+}
+const project = process.env.EXP_PROJECT, p = projects[project], dir = `C:/p/${project}`
+fs.mkdirSync(out, { recursive: true })
+const must = (cmd, args, cwd) => { const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', maxBuffer: 1e9 }); if (r.status !== 0) { console.log(cmd, args.join(' '), r.stderr?.slice(-3000)); process.exit(1) } return r.stdout.trim() }
+must('rustc', ['+1.99.1', '--edition=2024', '-O', path.join(here, 'whole.rs'), '-o', tool])
+must('git', ['clone', '-q', '--depth', '1', '--branch', p.from[1], p.from[0], dir])
+fs.rmSync(path.join(dir, 'rust-toolchain.toml'), { force: true }); fs.rmSync(path.join(dir, 'rust-toolchain'), { force: true })
+must('cargo', ['+1.99.1', 'fetch', '--locked'], dir)
+const results = [], line = path.join(out, 'line.json')
+const run = (name, what, round, args) => {
+	const v = plan.variants[name], target = `C:/t/${name.replaceAll(' ', '-')}`
+	fs.rmSync(line, { force: true })
+	const r = spawnSync(tool, [line, 'cargo', '+1.99.1', ...args, '--locked', '--offline', ...(p.pick ?? [])], { cwd: dir, encoding: 'utf8', maxBuffer: 1e9, env: { ...process.env, CARGO_TARGET_DIR: target, RUSTC: `C:/c/${v.build ?? 'official'}/bin/rustc.exe`, ...v.env } })
+	const m = JSON.parse(fs.readFileSync(line, 'utf8'))
+	if (!m.ok) console.log(r.stderr?.slice(-4000))
+	results.push({ project, name, what, round, ...m })
+	console.log(`${what}, round ${round}, ${name}: ${m.total} s, ${m.cpu} s of CPU (${m.kernel} in Windows), ${m.ram} GB of RAM, ${m.commit} GB committed${m.ok ? '' : ' FAILED'}`)
+}
+const clean = (name) => fs.rmSync(`C:/t/${name.replaceAll(' ', '-')}`, { recursive: true, force: true })
+const inTurns = (n) => names.map((_, i) => names[(i + n) % names.length])
+for (let round = 1; round <= (p.rounds ?? plan.rounds); round++) {
+	for (const n of inTurns(round)) { clean(n); run(n, 'check', round, ['check']) }
+	for (const n of inTurns(round + 1)) { clean(n); run(n, 'build', round, ['build']) }
+	for (const n of inTurns(round)) run(n, 'nothing changed', round, ['build'])
+	for (let k = 0; k < 2; k++) {
+		fs.appendFileSync(path.join(dir, p.edit), `\n#[allow(dead_code)]\nfn probe_${round}_${k}() -> usize { ${round * 10 + k} }\n`)
+		for (const n of inTurns(round + k)) run(n, 'edit', round * 10 + k, ['build'])
+	}
+	if (p.release) for (const n of inTurns(round)) { clean(n); run(n, 'release', round, ['build', '--release']) }
+}
+const mid = (l) => l.sort((a, b) => a - b)[l.length >> 1]
+console.log('\nMedians: seconds | CPU | kernel | RAM GB | commit GB, and against the first')
+for (const what of new Set(results.map((r) => r.what))) {
+	const of = (n) => { const o = results.filter((r) => r.what === what && r.name === n); return ['total', 'cpu', 'kernel', 'ram', 'commit'].map((k) => mid(o.map((r) => r[k]))) }
+	const first = of(names[0])
+	for (const n of names) console.log(`${project} ${what}, ${n}: ${of(n).map((v, i) => `${v.toFixed(2)} (${((v / first[i] - 1) * 100).toFixed(1)}%)`).join(' | ')}`)
+}
+fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify(results))
+if (results.some((r) => !r.ok)) process.exit(1)
