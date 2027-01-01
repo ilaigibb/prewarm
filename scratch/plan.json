@@ -1,9 +1,12 @@
 {
-	"builds": {},
+	"builds": { "ours": "53167083253" },
 	"rounds": 3,
-	"what": ["lib", "test", "line", "type"],
 	"variants": {
 		"official": {},
-		"segment": { "rustc": "C:/c/segment/bin/rustc.exe" }
+		"ours": { "rustc": "C:/c/ours/bin/rustc.exe" },
+		"map": { "rustc": "C:/c/ours/bin/rustc.exe", "env": { "RUSTC_MEM_MAP": "1" } },
+		"map mir": { "rustc": "C:/c/ours/bin/rustc.exe", "env": { "RUSTC_MEM_MAP": "1", "RUSTC_MEM_MIR": "1" } },
+		"map mir order": { "rustc": "C:/c/ours/bin/rustc.exe", "env": { "RUSTC_MEM_MAP": "1", "RUSTC_MEM_MIR": "1", "RUSTC_MEM_ORDER": "1" } },
+		"all": { "rustc": "C:/c/ours/bin/rustc.exe", "env": { "RUSTC_MEM_MAP": "1", "RUSTC_MEM_MIR": "1", "RUSTC_MEM_ORDER": "1", "RUSTC_MEM_CHECK": "1" } }
 	}
 }

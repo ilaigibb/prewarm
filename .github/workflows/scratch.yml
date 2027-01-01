@@ -15,6 +15,12 @@ jobs:
   measure:
     runs-on: windows-latest
     timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        what: ['lib', 'test,line,type']
+    env:
+      EXP_WHAT: ${{ matrix.what }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -43,19 +49,11 @@ jobs:
             zstd -dc /c/dl/$name/rustc.tar.zst | tar xf - -C /c/c/$name/bin
             /c/c/$name/bin/rustc -vV && ls -la /c/c/$name/bin/*.dll
           done
-      - name: A copy of the official compiler with Windows' segment heap
-        run: |
-          official=$(cygpath -u "$(rustc --print sysroot)"); mkdir -p /c/c/segment && cp -r "$official/." /c/c/segment/
-          mt=$(ls "/c/Program Files (x86)/Windows Kits/10/bin/"*/x64/mt.exe | tail -1); cd /c/c/segment/bin
-          "$mt" -nologo -manifest "$GITHUB_WORKSPACE/experiment/scratch/segment.xml" '-outputresource:rustc.exe;#1' && ./rustc.exe -vV
-          # The same manifest in a program that says which heap it got.
-          cd /c/c && rustc --edition=2024 "$GITHUB_WORKSPACE/experiment/scratch/which-heap.rs" -o heap.exe && ./heap.exe
-          "$mt" -nologo -manifest "$GITHUB_WORKSPACE/experiment/scratch/segment.xml" '-outputresource:heap.exe;#1' && ./heap.exe | tee heap.txt && grep -q segment heap.txt
       - run: node experiment/scratch/measure.mjs base
       - run: node experiment/scratch/measure.mjs
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !cancelled() }}
         with:
-          name: logs
+          name: logs-${{ matrix.what == 'lib' && 'lib' || 'test' }}
           path: ${{ runner.temp }}/logs
           retention-days: 30

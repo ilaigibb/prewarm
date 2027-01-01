@@ -1,5 +1,5 @@
 // Compiles `engine` alone with each compiler of plan.json, in turns: in full, after a one-line edit, after a new type
-// with derives. plan.json: { rounds, what: [...], variants: { name: { rustc?, env?, flags? } } }.
+// with derives. plan.json: { rounds, variants: { name: { rustc?, env?, flags? } } }.
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -30,7 +30,7 @@ const compile = (name, unit, what, round, clean) => {
 	results.push({ name, what, round, ...m })
 	console.log(`${what}, round ${round}, ${name}: ${m.total} s (front ${m.front}), ${m.cpu} s of CPU, ${m.ram} GB of RAM, ${m.commit} GB committed${m.ok ? '' : ' FAILED'}`)
 }
-const inTurns = (n) => names.map((_, i) => names[(i + n) % names.length]), want = (w) => plan.what.includes(w)
+const inTurns = (n) => names.map((_, i) => names[(i + n) % names.length]), want = (w) => process.env.EXP_WHAT.split(',').includes(w)
 const line = (n) => { const s = fs.readFileSync(rust, 'utf8'); fs.writeFileSync(rust, s.replace('-> ServerStatus {\n', `-> ServerStatus {\n    std::hint::black_box(${n}u32);\n`)) }
 const type = (n) => fs.appendFileSync(rust, `\n#[derive(Clone, Debug, PartialEq)]\npub struct Derived${n} { pub first: String }\n`)
 compile(names[0], 'lib', 'warm up', 0, true)
