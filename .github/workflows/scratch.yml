@@ -1,12 +1,12 @@
 name: Scratch, measure faster rustc
 on:
   push:
-    branches: [scratch/fast-measure]
+    branches: [scratch/fast-memory]
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: scratch-fast-measure-${{ github.sha }}
+  group: scratch-fast-memory-${{ github.sha }}
 defaults:
   run:
     shell: bash
