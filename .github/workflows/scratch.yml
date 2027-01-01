@@ -27,7 +27,7 @@ jobs:
           git config --global core.autocrlf false
           git config --global core.longpaths true
           git clone -q --depth 1 --branch 1.99.1 https://github.com/rust-lang/rust C:/r &
-          rustup toolchain install 1.99.1 --profile minimal -c rustfmt &
+          rustup toolchain install 1.99.1 --profile minimal -c rustfmt && rustup toolchain install 1.98.0 --profile minimal &
           mkdir -p C:/pgo && curl -sSf https://static.rust-lang.org/dist/reproducible-artifacts-1.99.1-x86_64-pc-windows-msvc.tar.xz -o C:/pgo/a.tar.xz && (cd C:/pgo && tar xJf a.tar.xz --strip-components=2)
           wait
           ls -la C:/pgo
@@ -37,6 +37,10 @@ jobs:
           for p in "$GITHUB_WORKSPACE"/scratch/patches/*.diff; do [ -f "$p" ] && git apply --verbose "$p"; done
           git diff --stat
           sys=$(cygpath -m "$(rustc +1.99.1 --print sysroot)")
+          # The official build is made by Cargo 1.98.0 and labels its crates "stable". Both go into the crate IDs.
+          old=$(cygpath -m "$(rustc +1.98.0 --print sysroot)")
+          sed -i 's/^            "bootstrap".to_string()$/            self.config.channel.to_string()/' src/bootstrap/src/core/builder/cargo.rs
+          git diff --stat -- src/bootstrap | grep cargo.rs
           # No build.description: it changes the function names, and then the profile fits nothing.
           cat > bootstrap.toml <<T
           change-id = "ignore"
@@ -45,7 +49,7 @@ jobs:
           [build]
           docs = false
           rustc = "$sys/bin/rustc.exe"
-          cargo = "$sys/bin/cargo.exe"
+          cargo = "$old/bin/cargo.exe"
           rustfmt = "$sys/bin/rustfmt.exe"
           local-rebuild = true
           print-step-timings = true
@@ -60,6 +64,12 @@ jobs:
           use = "C:/pgo/rustc-pgo.profdata"
           T
           cat bootstrap.toml
+      - name: Do the official speed profile's names fit
+        run: |
+          cd C:/r && env -u GITHUB_ACTIONS -u CI python x.py build compiler/rustc_span --stage 1
+          lib=$(find build -name 'librustc_span-*.rlib' | head -1); ls -la "$lib"
+          grep -aoE 'Cs[0-9A-Za-z]+_10rustc_(span|hash)' "$lib" | sort | uniq -c | sort -rn | head -4
+          grep -aqF 'Cs3f3hDOfqjQb_10rustc_span' "$lib" || { echo 'the IDs are not the official ones'; exit 1; }
       - name: Build it
         run: cd C:/r && env -u GITHUB_ACTIONS -u CI python x.py build compiler --stage 1
       - name: Keep the compiler and the build folder
