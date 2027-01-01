@@ -1,0 +1,9 @@
+{
+	"builds": { "ours": "53151596764" },
+	"rounds": 3,
+	"what": ["lib", "test", "line", "type"],
+	"variants": {
+		"official": {},
+		"ours": { "rustc": "C:/c/ours/bin/rustc.exe" }
+	}
+}

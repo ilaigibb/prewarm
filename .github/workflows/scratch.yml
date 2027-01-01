@@ -1,81 +1,53 @@
-name: Scratch, our own rustc
+name: Scratch, measure our rustc
 on:
   push:
-    branches: [scratch/rustc-build]
+    branches: [scratch/rustc-measure]
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: scratch-rustc-build
+  group: scratch-rustc-measure
   cancel-in-progress: true
 defaults:
   run:
     shell: bash
 jobs:
-  build:
+  measure:
     runs-on: windows-latest
-    timeout-minutes: 350
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          repository: amberitedev/code
+          ref: 9c70452172beba3a8b252f72ce8240df99201684
+          submodules: true
           persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: experiment
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .nvmrc
       - run: Set-MpPreference -DisableRealtimeMonitoring $true
         shell: pwsh
-      - name: Get rustc 1.99.1 and the official optimisation profile
+      - run: corepack enable && rustup toolchain install && pnpm install --frozen-lockfile --filter . --filter '@amberite/contracts...' --filter '@rsfx/codegen...'
+      - name: Put our compilers into copies of the official one
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git config --global core.autocrlf false
-          git config --global core.longpaths true
-          git clone -q --depth 1 --branch 1.99.1 https://github.com/rust-lang/rust C:/r &
-          rustup toolchain install 1.99.1 --profile minimal -c rustfmt &
-          mkdir -p C:/pgo && curl -sSf https://static.rust-lang.org/dist/reproducible-artifacts-1.99.1-x86_64-pc-windows-msvc.tar.xz -o C:/pgo/a.tar.xz && (cd C:/pgo && tar xJf a.tar.xz --strip-components=2)
-          wait
-          ls -la C:/pgo
-          cd C:/r
-          # Old times, so a build folder from an earlier run is still good for files nobody patched.
-          git ls-files -z | xargs -0 touch -d 2020-01-01
-          for p in "$GITHUB_WORKSPACE"/scratch/patches/*.diff; do [ -f "$p" ] && git apply --verbose "$p"; done
-          git diff --stat
-          sys=$(cygpath -m "$(rustc +1.99.1 --print sysroot)")
-          # No build.description: it changes the function names, and then the profile fits nothing.
-          cat > bootstrap.toml <<T
-          change-id = "ignore"
-          [llvm]
-          download-ci-llvm = true
-          [build]
-          docs = false
-          rustc = "$sys/bin/rustc.exe"
-          cargo = "$sys/bin/cargo.exe"
-          rustfmt = "$sys/bin/rustfmt.exe"
-          local-rebuild = true
-          print-step-timings = true
-          [rust]
-          channel = "stable"
-          codegen-units = 1
-          codegen-backends = ["llvm"]
-          debug = false
-          debuginfo-level = 0
-          incremental = false
-          [pgo.rustc]
-          use = "C:/pgo/rustc-pgo.profdata"
-          T
-          cat bootstrap.toml
-      - name: Build it
-        run: cd C:/r && env -u GITHUB_ACTIONS -u CI python x.py build compiler --stage 1
-      - name: Keep the compiler and the build folder
-        run: |
-          cd C:/r/build/x86_64-pc-windows-msvc && ls && ls -la stage1/bin && df -h C:
-          mkdir C:/out && cp stage1/bin/rustc.exe stage1/bin/*.dll C:/out/
-          tar -C C:/out -cf - . | zstd -3 -T0 > C:/rustc.tar.zst
-          cd C:/r && du -sh build && tar --format=posix --exclude='ci-llvm' -cf - build | zstd -3 -T0 > C:/build.tar.zst; ls -la C:/*.zst
+          official=$(cygpath -u "$(rustc --print sysroot)")
+          node -p "Object.entries(require('./experiment/scratch/plan.json').builds).map((b) => b.join(' ')).join('\n')" | tr -d '\r' | while read -r name id; do
+            mkdir -p /c/c/$name /c/dl/$name && cp -r "$official/." /c/c/$name/ && rm /c/c/$name/bin/rustc.exe /c/c/$name/bin/rustc_driver-*.dll
+            gh run download "$id" -R "$GITHUB_REPOSITORY" -n rustc -D C:/dl/$name < /dev/null
+            zstd -dc /c/dl/$name/rustc.tar.zst | tar xf - -C /c/c/$name/bin
+            /c/c/$name/bin/rustc -vV && ls -la /c/c/$name/bin/*.dll
+          done
+      - run: node experiment/scratch/measure.mjs base
+      - run: node experiment/scratch/measure.mjs
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() }}
         with:
-          name: rustc
-          path: C:/rustc.tar.zst
-          compression-level: 0
+          name: logs
+          path: ${{ runner.temp }}/logs
           retention-days: 30
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: build-folder
-          path: C:/build.tar.zst
-          compression-level: 0
-          retention-days: 7
