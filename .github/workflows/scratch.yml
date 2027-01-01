@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: ['line', 'type', 'type', 'lib', 'test']
+        what: ['line', 'type', 'lib', 'test', 'line', 'lib']
     env:
       EXP_WHAT: ${{ matrix.what }}
     steps:

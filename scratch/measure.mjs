@@ -48,5 +48,7 @@ for (const what of new Set(results.map((r) => r.what))) {
 	const first = of(names[0])
 	for (const n of names) console.log(`${what}, ${n}: ${of(n).map((v, i) => `${v.toFixed(2)} (${((v / first[i] - 1) * 100).toFixed(1)}%)`).join(' | ')}`)
 }
+console.log('\nFastest of each: seconds')
+for (const what of new Set(results.map((r) => r.what))) { const best = (n) => Math.min(...results.filter((r) => r.what === what && r.name === n).map((r) => r.total)); if (what !== 'warm up') console.log(`best ${what}: ${names.map((n) => `${n} ${best(n).toFixed(1)} (${((best(n) / best(names[0]) - 1) * 100).toFixed(1)}%)`).join(' | ')}`) }
 fs.writeFileSync(path.join(logs, 'results.json'), JSON.stringify(results))
 if (results.some((r) => !r.ok)) process.exit(1)
