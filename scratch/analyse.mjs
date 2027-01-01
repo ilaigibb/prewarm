@@ -10,7 +10,7 @@ const names = JSON.parse(fs.readFileSync(path.join(dir, 'names.json'), 'utf8'))
 const heaps = fs.readdirSync(dir).filter((f) => f.endsWith('.heap')).sort()
 const file = which === 'peak' ? heaps.at(-1) : `${which.padStart(3, '0')}.heap`
 const text = fs.readFileSync(path.join(dir, file), 'utf8'), rate = Number(text.match(/heap_v2\/(\d+)/)[1])
-const noise = /^(_?_?r[dg]?l?_|je_|prof_|malloc|calloc|realloc|posix_memalign|aligned_alloc|operator new|<?alloc::|<?hashbrown|<?core::|<?std::|__rust|_RNv.*___rust|do_rallocx|imalloc|<?smallvec|<?thin_vec|<?indexmap|<?rustc_index|llvm::allocate_buffer|llvm::SmallVectorBase|llvm::safe_malloc)/
+const noise = /^(_rjem|je_|prof_|malloc|calloc|realloc|posix_memalign|aligned_alloc|operator new|do_rallocx|imalloc|__rust|__rdl|<?alloc(\[|::)|<?hashbrown|<?core(\[|::)|<?std(\[|::)|<?smallvec|<?thin_vec|<?indexmap|<?rustc_index|<alloc|<&|<\(|<\[|llvm::allocate_buffer|llvm::SmallVectorBase|llvm::safe_malloc|llvm::BumpPtr|<rustc_arena|rustc_arena|<rustc_data_structures::(sharded|vec_cache|sync|fx|unord|marker)|rustc_data_structures::(sharded|vec_cache|sync|outline)|<rustc_middle::query::caches|<rustc_serialize|\?)/
 const nearest = new Map(), total = new Map()
 let all = 0
 const add = (m, k, v) => m.set(k, (m.get(k) ?? 0) + v)
