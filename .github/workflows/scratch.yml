@@ -36,8 +36,8 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libseccomp-dev bubblewrap > /dev/null; corepack enable; chmod +x scratch/wrap.sh; df -h / /mnt
       - run: |
           rustup toolchain install 1.99.1 --profile minimal
-          m="--git https://github.com/rust-lang/measureme --tag 12.0.3 summarize"
-          cargo +1.99.1 install $m || cargo +1.99.1 install --locked $m
+          # Its Linux code has a warning that its own settings turn into an error.
+          RUSTFLAGS="--cap-lints warn" cargo +1.99.1 install --quiet --git https://github.com/rust-lang/measureme --tag 12.0.3 summarize
           command -v summarize
       - run: node scratch/causes.mjs ${{ matrix.part }}
         env:
