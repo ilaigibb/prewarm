@@ -103,6 +103,38 @@ index cc7e081f..1ae0c84b 100644
      };
  
      tcx.sess.time("drop_ast", || mem::drop(node));
+diff --git a/compiler/rustc_codegen_ssa/src/back/link.rs b/compiler/rustc_codegen_ssa/src/back/link.rs
+index 014e3ee8..d3b7eefe 100644
+--- a/compiler/rustc_codegen_ssa/src/back/link.rs
++++ b/compiler/rustc_codegen_ssa/src/back/link.rs
+@@ -7,6 +7,7 @@
+ use std::ops::{ControlFlow, Deref};
+ use std::path::{Path, PathBuf};
+ use std::process::{Output, Stdio};
++use std::sync::OnceLock;
+ use std::{env, fmt, fs, io, mem, str};
+ 
+ use find_msvc_tools;
+@@ -300,6 +301,9 @@ fn find_bundled_library(
+     None
+ }
+ 
++/// Gives freed memory back to the system, for an allocator that keeps it: the linker needs a lot.
++pub static BEFORE_LINKER: OnceLock<fn()> = OnceLock::new();
++
+ /// Performs the linkage portion of the compilation phase. This will generate all
+ /// of the requested outputs for this compilation session.
+ pub fn link_binary(
+@@ -1285,6 +1289,9 @@ fn link_natively(
+         Regex::new(r"(unknown|unrecognized) (command line )?(option|argument)").unwrap();
+     let mut prog;
+     loop {
++        if let Some(give_back) = BEFORE_LINKER.get() {
++            give_back();
++        }
+         prog = sess.time("run_linker", || exec_linker(sess, &cmd, out_filename, flavor, tmpdir));
+         let Ok(ref output) = prog else {
+             break;
 diff --git a/compiler/rustc_codegen_ssa/src/back/write.rs b/compiler/rustc_codegen_ssa/src/back/write.rs
 index 2eaceb68..70171eb5 100644
 --- a/compiler/rustc_codegen_ssa/src/back/write.rs
@@ -285,17 +317,18 @@ index 2eaceb68..70171eb5 100644
  
          let maybe_lto_modules = sess.time("join_worker_thread", || match self.coordinator.join() {
 diff --git a/compiler/rustc_codegen_ssa/src/base.rs b/compiler/rustc_codegen_ssa/src/base.rs
-index 0468e3de..dc9618c1 100644
+index 0468e3de..93ff66ad 100644
 --- a/compiler/rustc_codegen_ssa/src/base.rs
 +++ b/compiler/rustc_codegen_ssa/src/base.rs
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,7 @@
  use std::collections::BTreeSet;
++use std::num::NonZero;
  use std::sync::Arc;
 +use std::sync::atomic::{AtomicUsize, Ordering};
  use std::time::{Duration, Instant};
  use std::{cmp, iter};
  
-@@ -11,7 +12,7 @@
+@@ -11,7 +13,7 @@
  };
  use rustc_data_structures::fx::{FxHashMap, FxIndexMap, FxIndexSet};
  use rustc_data_structures::profiling::{get_resident_set_size, print_time_passes_entry};
@@ -304,7 +337,7 @@ index 0468e3de..dc9618c1 100644
  use rustc_data_structures::unord::UnordMap;
  use rustc_hir::attrs::lang_items::LangItem;
  use rustc_hir::attrs::{DebuggerVisualizerType, EiiDecl, EiiImpl, OptimizeAttr};
-@@ -51,7 +52,7 @@
+@@ -51,7 +53,7 @@
  use crate::traits::*;
  use crate::{
      CachedModuleCodegen, CodegenLintLevelSpecs, CrateInfo, EiiLinkageImplInfo, EiiLinkageInfo,
@@ -313,7 +346,33 @@ index 0468e3de..dc9618c1 100644
  };
  
  pub(crate) fn bin_op_to_icmp_predicate(op: BinOp, signed: bool) -> IntPredicate {
-@@ -761,7 +762,7 @@ pub fn codegen_crate<
+@@ -711,6 +713,25 @@ pub fn allocator_shim_contents(tcx: TyCtxt<'_>, kind: AllocatorKind) -> Vec<Allo
+     methods
+ }
+ 
++/// Up to the largest, when most of the MIR is gone. The smallest quarter comes last, to keep all
++/// LLVM threads busy until the end. One that is so large that it would still run when all others are
++/// done comes earlier. `sorted` starts with the largest.
++fn largest_late<T: Copy>(sorted: &[T], size: impl Fn(T) -> usize, threads: usize) -> Vec<T> {
++    let (main, tail) = sorted.split_at(sorted.len() * 3 / 4);
++    let mut left: usize = sorted.iter().map(|&cgu| size(cgu)).sum();
++    let mut main = main.iter().copied().peekable();
++    let mut order = Vec::with_capacity(sorted.len());
++    while let Some(&largest) = main.peek() {
++        // Twice, as sizes are only estimates.
++        let next = if size(largest) * threads * 2 >= left { main.next() } else { main.next_back() };
++        let next = next.unwrap();
++        left -= size(next);
++        order.push(next);
++    }
++    order.extend(tail);
++    order
++}
++
+ pub fn codegen_crate<
+     B: ExtraBackendMethods<Module = M> + WriteBackendMethods<Module = M>,
+     M: Send,
+@@ -761,7 +782,7 @@ pub fn codegen_crate<
          None
      };
  
@@ -322,23 +381,21 @@ index 0468e3de..dc9618c1 100644
  
      // For better throughput during parallel processing by LLVM, we used to sort
      // CGUs largest to smallest. This would lead to better thread utilization
-@@ -779,7 +780,14 @@ pub fn codegen_crate<
+@@ -779,7 +800,12 @@ pub fn codegen_crate<
          sorted_cgus.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
  
          let (first_half, second_half) = sorted_cgus.split_at(sorted_cgus.len() / 2);
 -        first_half.iter().interleave(second_half.iter().rev()).copied().collect()
 +        if give_back::is_on("RUSTC_MEM_ORDER") {
-+            // Up to the largest, when most of the MIR is gone. The smallest quarter comes last,
-+            // to keep all LLVM threads busy until the end.
-+            let (main, tail) = sorted_cgus.split_at(sorted_cgus.len() * 3 / 4);
-+            main.iter().rev().chain(tail).copied().collect()
++            let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
++            largest_late(&sorted_cgus, |cgu| cgu.size_estimate(), threads)
 +        } else {
 +            first_half.iter().interleave(second_half.iter().rev()).copied().collect()
 +        }
      };
  
      // Calculate the CGU reuse
-@@ -794,9 +802,53 @@ pub fn codegen_crate<
+@@ -794,9 +820,56 @@ pub fn codegen_crate<
          }
      });
  
@@ -360,7 +417,10 @@ index 0468e3de..dc9618c1 100644
      let start_rss = tcx.sess.opts.unstable_opts.time_passes.then(|| get_resident_set_size());
  
 +    let inline_worker = ongoing_codegen.inline_worker.take();
++    // For an edit. When everything is compiled LLVM keeps the other threads busy, and this would
++    // only have more codegen units in memory at once.
 +    let compiled_inline = if give_back::is_on("RUSTC_PAR_CGU")
++        && cgu_reuse.iter().filter(|&&reuse| reuse == CguReuse::No).count() * 2 < cgu_reuse.len()
 +        && let Some(threads) = tcx.sess.opts.jobs.frontend
 +        && let Some(worker) = inline_worker
 +    {
@@ -392,7 +452,7 @@ index 0468e3de..dc9618c1 100644
      // The non-parallel compiler can only translate codegen units to LLVM IR
      // on a single thread, leading to a staircase effect where the N LLVM
      // threads have to wait on the single codegen threads to generate work
-@@ -807,7 +859,9 @@ pub fn codegen_crate<
+@@ -807,7 +880,9 @@ pub fn codegen_crate<
      // This likely is a temporary measure. Once we don't have to support the
      // non-parallel compiler anymore, we can compile CGUs end-to-end in
      // parallel and get rid of the complicated scheduling logic.
@@ -403,7 +463,7 @@ index 0468e3de..dc9618c1 100644
          tcx.sess.time("compile_first_CGU_batch", || {
              // Try to find one CGU to compile per thread.
              let cgus: Vec<_> = cgu_reuse
-@@ -832,8 +886,18 @@ pub fn codegen_crate<
+@@ -832,8 +907,18 @@ pub fn codegen_crate<
      } else {
          FxHashMap::default()
      };
@@ -422,7 +482,7 @@ index 0468e3de..dc9618c1 100644
          ongoing_codegen.wait_for_signal_to_codegen_item();
          ongoing_codegen.check_for_errors(tcx.sess);
  
-@@ -847,6 +911,9 @@ pub fn codegen_crate<
+@@ -847,6 +932,9 @@ pub fn codegen_crate<
                      let start_time = Instant::now();
                      let module = backend.compile_codegen_unit(tcx, cgu.name());
                      total_codegen_time += start_time.elapsed();
@@ -718,7 +778,7 @@ index 6ebd1914..d71affdd 100644
  # tidy-alphabetical-start
  ctrlc = "3.4.4"
 diff --git a/compiler/rustc_driver_impl/src/lib.rs b/compiler/rustc_driver_impl/src/lib.rs
-index e2c9f3f9..8dd82bb9 100644
+index e2c9f3f9..84c0860f 100644
 --- a/compiler/rustc_driver_impl/src/lib.rs
 +++ b/compiler/rustc_driver_impl/src/lib.rs
 @@ -83,6 +83,8 @@
@@ -730,12 +790,21 @@ index e2c9f3f9..8dd82bb9 100644
  pub mod args;
  pub mod pretty;
  #[macro_use]
+@@ -338,6 +340,8 @@ pub fn run_compiler(at_args: &[String], callbacks: &mut (dyn Callbacks + Send))
+         // Linking is done outside the `compiler.enter()` so that the
+         // `GlobalCtxt` within `Queries` can be freed as early as possible.
+         if let (Some(linker), incr_comp_session) = linker {
++            #[cfg(windows)]
++            let _ = rustc_codegen_ssa::back::link::BEFORE_LINKER.set(windows_malloc::give_back_freed);
+             linker.link(sess, incr_comp_session, codegen_backend);
+         }
+     })
 diff --git a/compiler/rustc_driver_impl/src/windows_malloc.rs b/compiler/rustc_driver_impl/src/windows_malloc.rs
 new file mode 100644
-index 00000000..e6f3860f
+index 00000000..633d0d6e
 --- /dev/null
 +++ b/compiler/rustc_driver_impl/src/windows_malloc.rs
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,55 @@
 +//! Uses mimalloc instead of the Windows heap, for Rust and for LLVM's C++ alike. Both have to use
 +//! the same one, as they pass memory to each other.
 +
@@ -743,6 +812,14 @@ index 00000000..e6f3860f
 +
 +#[global_allocator]
 +static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
++
++unsafe extern "C" {
++    fn mi_collect(force: bool);
++}
++
++pub(crate) fn give_back_freed() {
++    unsafe { mi_collect(true) }
++}
 +
 +#[unsafe(no_mangle)]
 +unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
@@ -783,73 +860,96 @@ index 00000000..e6f3860f
 +unsafe extern "C" fn strndup(s: *const c_char, n: usize) -> *mut c_char {
 +    unsafe { libmimalloc_sys::mi_strndup(s, n) }
 +}
+diff --git a/compiler/rustc_hir_analysis/src/check/compare_impl_item/refine.rs b/compiler/rustc_hir_analysis/src/check/compare_impl_item/refine.rs
+index 0b40d802..bea7a85a 100644
+--- a/compiler/rustc_hir_analysis/src/check/compare_impl_item/refine.rs
++++ b/compiler/rustc_hir_analysis/src/check/compare_impl_item/refine.rs
+@@ -28,19 +28,23 @@ pub(crate) fn check_refining_return_position_impl_trait_in_trait<'tcx>(
+     }
+ 
+     // unreachable traits don't have any library guarantees, there's no need to do this check.
+-    let is_internal = trait_m
+-        .container_id(tcx)
+-        .as_local()
+-        .is_some_and(|trait_def_id| !tcx.effective_visibilities(()).is_reachable(trait_def_id))
+-        // If a type in the trait ref is private, then there's also no reason to do this check.
+-        || impl_trait_ref.args.iter().any(|arg| {
+-            if let Some(ty) = arg.as_type()
+-                && let Some(self_visibility) = type_visibility(tcx, ty)
+-            {
+-                return !self_visibility.is_public();
+-            }
+-            false
+-        });
++    // Only asked when there is something to report: `effective_visibilities` needs the hidden type
++    // of every opaque type, so it checks most function bodies, on one thread.
++    let is_internal = || {
++        trait_m
++            .container_id(tcx)
++            .as_local()
++            .is_some_and(|trait_def_id| !tcx.effective_visibilities(()).is_reachable(trait_def_id))
++            // If a type in the trait ref is private, then there's also no reason to do this check.
++            || impl_trait_ref.args.iter().any(|arg| {
++                if let Some(ty) = arg.as_type()
++                    && let Some(self_visibility) = type_visibility(tcx, ty)
++                {
++                    return !self_visibility.is_public();
++                }
++                false
++            })
++    };
+ 
+     let impl_def_id = impl_m.container_id(tcx);
+     let impl_m_args = ty::GenericArgs::identity_for_item(tcx, impl_m.def_id);
+@@ -99,7 +103,7 @@ pub(crate) fn check_refining_return_position_impl_trait_in_trait<'tcx>(
+                 trait_m.def_id,
+                 impl_m.def_id,
+                 None,
+-                is_internal,
++                is_internal(),
+             );
+             return;
+         };
+@@ -119,7 +123,7 @@ pub(crate) fn check_refining_return_position_impl_trait_in_trait<'tcx>(
+                 trait_m.def_id,
+                 impl_m.def_id,
+                 None,
+-                is_internal,
++                is_internal(),
+             );
+             return;
+         }
+@@ -221,7 +225,7 @@ pub(crate) fn check_refining_return_position_impl_trait_in_trait<'tcx>(
+                 trait_m.def_id,
+                 impl_m.def_id,
+                 Some(span),
+-                is_internal,
++                is_internal(),
+             );
+             return;
+         }
+@@ -255,7 +259,7 @@ pub(crate) fn check_refining_return_position_impl_trait_in_trait<'tcx>(
+                 tcx,
+                 impl_opaque.kind.expect_local(),
+                 trait_captures,
+-                is_internal,
++                is_internal(),
+             );
+         }
+     }
 diff --git a/compiler/rustc_hir_analysis/src/lib.rs b/compiler/rustc_hir_analysis/src/lib.rs
-index 572200db..0a6e5bd6 100644
+index 572200db..3c2666e8 100644
 --- a/compiler/rustc_hir_analysis/src/lib.rs
 +++ b/compiler/rustc_hir_analysis/src/lib.rs
-@@ -82,8 +82,10 @@
+@@ -82,6 +82,7 @@
  mod variance;
  
  use rustc_abi::{CVariadicStatus, ExternAbi};
 +use rustc_data_structures::sync::par_for_each_in;
  use rustc_hir as hir;
  use rustc_hir::def::DefKind;
-+use rustc_hir::def_id::LocalDefId;
  use rustc_middle::mir::interpret::GlobalId;
- use rustc_middle::query::Providers;
- use rustc_middle::ty::{Const, Ty, TyCtxt};
-@@ -145,9 +147,50 @@ pub fn provide(providers: &mut Providers) {
-     };
- }
- 
-+/// Whether the hidden type of an opaque type comes from the body of the function that returns it.
-+fn is_defined_by_function(tcx: TyCtxt<'_>, id: LocalDefId) -> bool {
-+    match tcx.hir_node_by_def_id(id).expect_opaque_ty().origin {
-+        hir::OpaqueTyOrigin::FnReturn {
-+            parent,
-+            in_trait_or_impl: Some(hir::RpitContext::Trait),
-+        }
-+        | hir::OpaqueTyOrigin::AsyncFn {
-+            parent,
-+            in_trait_or_impl: Some(hir::RpitContext::Trait),
-+        } => tcx.hir_node_by_def_id(parent).body_id().is_some(),
-+        hir::OpaqueTyOrigin::FnReturn { .. } | hir::OpaqueTyOrigin::AsyncFn { .. } => true,
-+        hir::OpaqueTyOrigin::TyAlias { .. } => false,
-+    }
-+}
-+
- pub fn check_crate(tcx: TyCtxt<'_>) {
-     let _prof_timer = tcx.sess.timer("type_check_crate");
- 
-+    // `effective_visibilities` asks for the hidden type of every opaque type, one after the other,
-+    // and needs the whole function to be checked for each. The well-formedness checks of trait impls
-+    // ask for it early, so without this nearly all threads wait for the one that is in there.
-+    if rustc_data_structures::sync::is_dyn_thread_safe() {
-+        tcx.sess.time("hidden_types", || {
-+            // Types first: an error in one says more than the errors it causes in function bodies.
-+            let items = tcx.hir_crate_items(());
-+            let _: Result<(), ErrorGuaranteed> = items
-+                .par_items(|item| match tcx.def_kind(item.owner_id) {
-+                    DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Trait => {
-+                        tcx.ensure_result().check_well_formed(item.owner_id.def_id)
-+                    }
-+                    _ => Ok(()),
-+                })
-+                .and_then(|()| {
-+                    items.par_opaques(|id| {
-+                        if is_defined_by_function(tcx, id) {
-+                            tcx.ensure_ok().type_of(id);
-+                        }
-+                        Ok(())
-+                    })
-+                });
-+        });
-+    }
-+
-     tcx.sess.time("coherence_checking", || {
-         // When discarding query call results, use an explicit type to indicate
-         // what we are intending to discard, to help future type-based refactoring.
-@@ -155,9 +198,9 @@ pub fn check_crate(tcx: TyCtxt<'_>) {
+@@ -155,9 +156,9 @@ pub fn check_crate(tcx: TyCtxt<'_>) {
  
          let _: R = tcx.ensure_result().check_type_wf(());
  
@@ -1731,6 +1831,33 @@ index 5d7820df..b60ea7bd 100644
      });
  
      // The set of MonoItems was created in an inherently indeterministic order because
+diff --git a/compiler/rustc_monomorphize/src/partitioning.rs b/compiler/rustc_monomorphize/src/partitioning.rs
+index 1b3e4113..14c18529 100644
+--- a/compiler/rustc_monomorphize/src/partitioning.rs
++++ b/compiler/rustc_monomorphize/src/partitioning.rs
+@@ -100,7 +100,7 @@
+ 
+ use rustc_data_structures::either::Either;
+ use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
+-use rustc_data_structures::sync::par_join;
++use rustc_data_structures::sync::{is_dyn_thread_safe, par_for_each_in, par_join};
+ use rustc_data_structures::unord::{UnordMap, UnordSet};
+ use rustc_hir::attrs::lang_items::LangItem;
+ use rustc_hir::attrs::{InlineAttr, Linkage};
+@@ -1182,6 +1182,13 @@ fn collect_and_partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitio
+     tcx.dcx().abort_if_errors();
+ 
+     let (codegen_units, _) = tcx.sess.time("partition_and_assert_distinct_symbols", || {
++        // Both halves below ask for these one function after the other.
++        if is_dyn_thread_safe() {
++            par_for_each_in(&items, |item| {
++                item.size_estimate(tcx);
++                item.symbol_name(tcx);
++            });
++        }
+         par_join(
+             || {
+                 let mut codegen_units = partition(tcx, items.iter().copied(), &usage_map);
 diff --git a/compiler/rustc_query_impl/src/incremental.rs b/compiler/rustc_query_impl/src/incremental.rs
 index 341c9f5e..5edf0c66 100644
 --- a/compiler/rustc_query_impl/src/incremental.rs
@@ -1781,3 +1908,24 @@ index efbffa8c..397cadbf 100644
          },
      };
      let backend = match matches.opt_str("jobs-backend") {
+diff --git a/compiler/rustc_traits/src/codegen.rs b/compiler/rustc_traits/src/codegen.rs
+index e03b67f8..50e0c17c 100644
+--- a/compiler/rustc_traits/src/codegen.rs
++++ b/compiler/rustc_traits/src/codegen.rs
+@@ -48,6 +48,16 @@ pub(crate) fn codegen_select_candidate<'tcx>(
+ 
+     debug!(?selection);
+ 
++    // Of a smart pointer that is unsized, only which impl does it is asked. Its nested obligations
++    // hold, as the coercion passed type checking, and proving that a large future in a
++    // `Pin<Box<dyn Future + Send>>` is `Send` again takes very long.
++    if tcx.lang_items().coerce_unsized_trait() == Some(trait_ref.def_id) {
++        let impl_source = infcx.resolve_vars_if_possible(selection.clone().map(|_| ()));
++        if !impl_source.has_non_region_infer() {
++            return Ok(&*tcx.arena.alloc(tcx.erase_and_anonymize_regions(impl_source)));
++        }
++    }
++
+     // Currently, we use a fulfillment context to completely resolve
+     // all nested obligations. This is because they can inform the
+     // inference of the impl's type parameters.
