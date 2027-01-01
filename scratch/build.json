@@ -1,6 +1,3 @@
 [
-	{ "name": "par", "patch": "par" },
-	{ "name": "syms", "patch": "par", "debug": "1" },
-	{ "name": "mi", "patch": "mi" },
 	{ "name": "mi-lto", "patch": "mi", "lto": "thin" }
 ]

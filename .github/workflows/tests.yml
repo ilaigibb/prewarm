@@ -15,7 +15,9 @@ jobs:
       matrix:
         include:
           - { name: one thread, args: "" }
-          - { name: everything on, args: "--parallel-frontend-threads=4", on: "1" }
+          - { name: everything on, args: "--parallel-frontend-threads=4" }
+          - { name: generated code, args: "", suites: tests/codegen-llvm tests/mir-opt tests/assembly-llvm }
+          - { name: generated code without our changes, args: "", suites: tests/codegen-llvm tests/mir-opt tests/assembly-llvm, official: "1" }
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -25,7 +27,7 @@ jobs:
       - name: Get rustc 1.99.1 with the patch
         run: |
           git clone -q --depth 1 --branch 1.99.1 https://github.com/rust-lang/rust "$HOME/r" && cd "$HOME/r"
-          git apply "$GITHUB_WORKSPACE/scratch/patches/par.diff" && git diff --stat
+          if [ -z "${{ matrix.official }}" ]; then git apply "$GITHUB_WORKSPACE/scratch/patches/par.diff" && git diff --stat; fi
           cat > bootstrap.toml <<T
           change-id = "ignore"
           [llvm]
@@ -41,8 +43,7 @@ jobs:
       - name: Test it
         run: |
           cd "$HOME/r"
-          if [ -n "${{ matrix.on }}" ]; then export RUSTC_PAR_CGU=1 RUSTC_MEM_MAP=1 RUSTC_MEM_MIR=1 RUSTC_MEM_ORDER=1 RUSTC_MEM_CHECK=1; fi
-          env -u GITHUB_ACTIONS -u CI python3 x.py test tests/incremental tests/ui tests/codegen-units --stage 1 --no-fail-fast ${{ matrix.args && format('-- {0}', matrix.args) || '' }} 2>&1 | tee "$RUNNER_TEMP/tests.txt" | grep -E "^test result|^    \[|FAILED|panicked|^failures" | tail -300
+          env -u GITHUB_ACTIONS -u CI python3 x.py test ${{ matrix.suites || 'tests/incremental tests/ui tests/codegen-units' }} --stage 1 --no-fail-fast ${{ matrix.args && format('-- {0}', matrix.args) || '' }} 2>&1 | tee "$RUNNER_TEMP/tests.txt" | grep -E "^test result|^    \[|FAILED|panicked|^failures" | tail -300
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !cancelled() }}
         with:

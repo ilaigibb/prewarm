@@ -285,10 +285,10 @@ index 2eaceb68..70171eb5 100644
  
          let maybe_lto_modules = sess.time("join_worker_thread", || match self.coordinator.join() {
 diff --git a/compiler/rustc_codegen_ssa/src/base.rs b/compiler/rustc_codegen_ssa/src/base.rs
-index 0468e3de..93ff66ad 100644
+index 0468e3de..78652255 100644
 --- a/compiler/rustc_codegen_ssa/src/base.rs
 +++ b/compiler/rustc_codegen_ssa/src/base.rs
-@@ -1,5 +1,7 @@
+@@ -1,9 +1,10 @@
  use std::collections::BTreeSet;
 +use std::num::NonZero;
  use std::sync::Arc;
@@ -296,7 +296,11 @@ index 0468e3de..93ff66ad 100644
  use std::time::{Duration, Instant};
  use std::{cmp, iter};
  
-@@ -11,7 +13,7 @@
+-use itertools::Itertools;
+ use rustc_abi::FIRST_VARIANT;
+ use rustc_ast::expand::allocator::{
+     ALLOC_ERROR_HANDLER, ALLOCATOR_METHODS, AllocatorKind, AllocatorMethod, AllocatorMethodInput,
+@@ -11,7 +12,7 @@
  };
  use rustc_data_structures::fx::{FxHashMap, FxIndexMap, FxIndexSet};
  use rustc_data_structures::profiling::{get_resident_set_size, print_time_passes_entry};
@@ -305,7 +309,7 @@ index 0468e3de..93ff66ad 100644
  use rustc_data_structures::unord::UnordMap;
  use rustc_hir::attrs::lang_items::LangItem;
  use rustc_hir::attrs::{DebuggerVisualizerType, EiiDecl, EiiImpl, OptimizeAttr};
-@@ -51,7 +53,7 @@
+@@ -51,7 +52,7 @@
  use crate::traits::*;
  use crate::{
      CachedModuleCodegen, CodegenLintLevelSpecs, CrateInfo, EiiLinkageImplInfo, EiiLinkageInfo,
@@ -314,7 +318,7 @@ index 0468e3de..93ff66ad 100644
  };
  
  pub(crate) fn bin_op_to_icmp_predicate(op: BinOp, signed: bool) -> IntPredicate {
-@@ -711,6 +713,25 @@ pub fn allocator_shim_contents(tcx: TyCtxt<'_>, kind: AllocatorKind) -> Vec<Allo
+@@ -711,6 +712,25 @@ pub fn allocator_shim_contents(tcx: TyCtxt<'_>, kind: AllocatorKind) -> Vec<Allo
      methods
  }
  
@@ -340,7 +344,7 @@ index 0468e3de..93ff66ad 100644
  pub fn codegen_crate<
      B: ExtraBackendMethods<Module = M> + WriteBackendMethods<Module = M>,
      M: Send,
-@@ -761,7 +782,7 @@ pub fn codegen_crate<
+@@ -761,7 +781,7 @@ pub fn codegen_crate<
          None
      };
  
@@ -349,37 +353,36 @@ index 0468e3de..93ff66ad 100644
  
      // For better throughput during parallel processing by LLVM, we used to sort
      // CGUs largest to smallest. This would lead to better thread utilization
-@@ -779,7 +800,12 @@ pub fn codegen_crate<
+@@ -771,15 +791,13 @@ pub fn codegen_crate<
+     // However, this strategy would lead to high memory usage, as it meant the
+     // LLVM-IR for all of the largest CGUs would be resident in memory at once.
+     //
+-    // Instead, we can compromise by ordering CGUs such that the largest and
+-    // smallest are first, second largest and smallest are next, etc. If there
+-    // are large size variations, this can reduce memory usage significantly.
++    // Instead, the large ones come when most of the MIR has been freed.
+     let codegen_units: Vec<_> = {
+         let mut sorted_cgus = codegen_units.iter().collect::<Vec<_>>();
          sorted_cgus.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
  
-         let (first_half, second_half) = sorted_cgus.split_at(sorted_cgus.len() / 2);
+-        let (first_half, second_half) = sorted_cgus.split_at(sorted_cgus.len() / 2);
 -        first_half.iter().interleave(second_half.iter().rev()).copied().collect()
-+        if give_back::is_on("RUSTC_MEM_ORDER") {
-+            let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
-+            largest_late(&sorted_cgus, |cgu| cgu.size_estimate(), threads)
-+        } else {
-+            first_half.iter().interleave(second_half.iter().rev()).copied().collect()
-+        }
++        let threads = std::thread::available_parallelism().map_or(1, NonZero::get);
++        largest_late(&sorted_cgus, |cgu| cgu.size_estimate(), threads)
      };
  
      // Calculate the CGU reuse
-@@ -794,9 +820,56 @@ pub fn codegen_crate<
+@@ -794,9 +812,50 @@ pub fn codegen_crate<
          }
      });
  
-+    if give_back::is_on("RUSTC_MEM_CHECK") {
-+        tcx.sess.time("free_checking_results", || give_back::free_checking_results(tcx));
-+    }
-+    let mut mir_in_use = if give_back::is_on("RUSTC_MEM_MIR") {
-+        tcx.sess.time("free_unused_mir", || {
-+            let to_compile = iter::zip(&codegen_units, &cgu_reuse)
-+                .filter(|&(_, &reuse)| reuse == CguReuse::No)
-+                .map(|(&cgu, _)| cgu);
-+            give_back::MirInUse::new(tcx, to_compile)
-+        })
-+    } else {
-+        None
-+    };
++    tcx.sess.time("free_checking_results", || give_back::free_checking_results(tcx));
++    let mut mir_in_use = tcx.sess.time("free_unused_mir", || {
++        let to_compile = iter::zip(&codegen_units, &cgu_reuse)
++            .filter(|&(_, &reuse)| reuse == CguReuse::No)
++            .map(|(&cgu, _)| cgu);
++        give_back::MirInUse::new(tcx, to_compile)
++    });
 +
      let mut total_codegen_time = Duration::new(0, 0);
      let start_rss = tcx.sess.opts.unstable_opts.time_passes.then(|| get_resident_set_size());
@@ -387,8 +390,8 @@ index 0468e3de..93ff66ad 100644
 +    let inline_worker = ongoing_codegen.inline_worker.take();
 +    // For an edit. When everything is compiled LLVM keeps the other threads busy, and this would
 +    // only have more codegen units in memory at once.
-+    let compiled_inline = if give_back::is_on("RUSTC_PAR_CGU")
-+        && cgu_reuse.iter().filter(|&&reuse| reuse == CguReuse::No).count() * 2 < cgu_reuse.len()
++    let to_compile = cgu_reuse.iter().filter(|&&reuse| reuse == CguReuse::No).count();
++    let compiled_inline = if to_compile * 2 < cgu_reuse.len()
 +        && let Some(threads) = tcx.sess.opts.jobs.frontend
 +        && let Some(worker) = inline_worker
 +    {
@@ -420,7 +423,7 @@ index 0468e3de..93ff66ad 100644
      // The non-parallel compiler can only translate codegen units to LLVM IR
      // on a single thread, leading to a staircase effect where the N LLVM
      // threads have to wait on the single codegen threads to generate work
-@@ -807,7 +880,9 @@ pub fn codegen_crate<
+@@ -807,7 +866,9 @@ pub fn codegen_crate<
      // This likely is a temporary measure. Once we don't have to support the
      // non-parallel compiler anymore, we can compile CGUs end-to-end in
      // parallel and get rid of the complicated scheduling logic.
@@ -431,7 +434,7 @@ index 0468e3de..93ff66ad 100644
          tcx.sess.time("compile_first_CGU_batch", || {
              // Try to find one CGU to compile per thread.
              let cgus: Vec<_> = cgu_reuse
-@@ -832,8 +907,18 @@ pub fn codegen_crate<
+@@ -832,8 +893,18 @@ pub fn codegen_crate<
      } else {
          FxHashMap::default()
      };
@@ -450,7 +453,7 @@ index 0468e3de..93ff66ad 100644
          ongoing_codegen.wait_for_signal_to_codegen_item();
          ongoing_codegen.check_for_errors(tcx.sess);
  
-@@ -847,6 +932,9 @@ pub fn codegen_crate<
+@@ -847,6 +918,9 @@ pub fn codegen_crate<
                      let start_time = Instant::now();
                      let module = backend.compile_codegen_unit(tcx, cgu.name());
                      total_codegen_time += start_time.elapsed();
@@ -462,14 +465,14 @@ index 0468e3de..93ff66ad 100644
                  // This will unwind if there are errors, which triggers our `AbortCodegenOnDrop`
 diff --git a/compiler/rustc_codegen_ssa/src/give_back.rs b/compiler/rustc_codegen_ssa/src/give_back.rs
 new file mode 100644
-index 00000000..f5ff6473
+index 00000000..5c0e6f6b
 --- /dev/null
 +++ b/compiler/rustc_codegen_ssa/src/give_back.rs
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,135 @@
 +//! Gives memory back while codegen runs: results that only the checking half asks for, and the
 +//! MIR of a function once the last codegen unit that needs it has been compiled.
 +
-+use std::{env, ptr};
++use std::ptr;
 +
 +use rustc_data_structures::fx::FxIndexMap;
 +use rustc_data_structures::sync::DynSend;
@@ -479,10 +482,6 @@ index 00000000..f5ff6473
 +use rustc_middle::query::{QueryCache, erase};
 +use rustc_middle::ty::{InstanceKind, TyCtxt};
 +use rustc_session::config::{OptLevel, OutputType};
-+
-+pub(crate) fn is_on(name: &str) -> bool {
-+    env::var_os(name).is_some_and(|value| value == "1")
-+}
 +
 +/// Empties caches that codegen never reads. The trait caches may be asked again, and are then
 +/// simply filled again.
@@ -636,7 +635,7 @@ index 478fc063..62300773 100644
      /// The number of tokens assigned to actively working threads,
      /// possibly including the single permanently held token.
 diff --git a/compiler/rustc_data_structures/src/memmap.rs b/compiler/rustc_data_structures/src/memmap.rs
-index d64a5862..e88c4821 100644
+index d64a5862..b517d34f 100644
 --- a/compiler/rustc_data_structures/src/memmap.rs
 +++ b/compiler/rustc_data_structures/src/memmap.rs
 @@ -24,7 +24,14 @@ pub unsafe fn map(file: File) -> io::Result<Self> {
@@ -648,7 +647,7 @@ index d64a5862..e88c4821 100644
 +        // there too, until the page is written to, so a plain one is not less safe.
 +        //
          // SAFETY: The caller must ensure that this is safe.
-+        if cfg!(windows) && std::env::var_os("RUSTC_MEM_MAP").is_some_and(|value| value == "1") {
++        if cfg!(windows) {
 +            return unsafe { memmap2::MmapOptions::new().map(&file).map(Mmap) };
 +        }
          unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file).map(Mmap) }
