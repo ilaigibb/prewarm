@@ -69,16 +69,19 @@ pub fn seed(checkout: &Checkout, rust: &Rust) -> Result<()> {
     if debug.exists() && (looked() || is_busy(&debug)) {
         return Ok(());
     }
-    let started = if other_outputs(checkout) {
-        Err("Cargo built in another folder here, which would miss changes after a copy".into())
-    } else {
+    let started = if !other_outputs(checkout) {
         start(checkout, rust, &target)
+    } else if debug.exists() {
+        Ok(Started::Kept)
+    } else {
+        Err("Cargo built in another folder here, which would miss changes after a copy".into())
     };
     match started {
         // Cargo compiles what is out of date in it, as always.
-        Err(_) if debug.exists() => {}
+        Ok(Started::KeptForNow) => return Ok(()),
+        Err(_) if debug.exists() => return Ok(()),
         Err(error) => log!("every crate compiles, as no other build could be copied: {error}"),
-        Ok(true) if !rust.moves_incremental => {
+        Ok(Started::Copied) if !rust.moves_incremental => {
             log!(
                 "the first edit of each crate compiles all of it: this Rust reuses no incremental data from another folder"
             );
@@ -125,6 +128,19 @@ fn drop_output(target: &Path) -> Result<()> {
         Ok(()) => log!("starting the build output again, as another version of Rust compiled it"),
         Err(error) => log!("every crate compiles: another Rust compiled the output, and {error}"),
     }
+    Ok(())
+}
+
+/// Windows refuses while a program in the output runs, or a file in it is open. This moves it and
+/// back. Killed in between, or unable to move it back, the next start finds none and copies one.
+fn can_move(target: &Path) -> Result<()> {
+    let (debug, moved) = (target.join("debug"), target.join(format!("{DROPPED}not")));
+    if is_busy(&debug) {
+        return Err(format!("Cargo is running in {}", debug.display()).into());
+    }
+    fs::rename(&debug, &moved)
+        .map_err(|error| format!("{} is in use: {error}", debug.display()))?;
+    let _ = fs::rename(&moved, &debug);
     Ok(())
 }
 
@@ -243,9 +259,16 @@ struct New<'a> {
     incremental: bool,
 }
 
-/// Copies the best output there is, whether or not this checkout has one already. False when the one
-/// it has stays.
-fn start(checkout: &Checkout, rust: &Rust, target: &Path) -> Result<bool> {
+enum Started {
+    Copied,
+    /// The output this checkout has stays, until `base` changes.
+    Kept,
+    /// It stays, but the next build may find one to copy.
+    KeptForNow,
+}
+
+/// Copies the best output there is, whether or not this checkout has one already.
+fn start(checkout: &Checkout, rust: &Rust, target: &Path) -> Result<Started> {
     let since = SystemTime::now();
     let crates = crates(&checkout.root)?;
     let inputs: Vec<String> =
@@ -259,20 +282,34 @@ fn start(checkout: &Checkout, rust: &Rust, target: &Path) -> Result<bool> {
     let debug = target.join("debug");
     let own = debug.exists().then(|| new.own(&debug));
     if own.as_ref().is_some_and(|own| own.stale.len() < WORTH_REPLACING) {
-        return Ok(false);
+        return Ok(Started::Kept);
     }
     let mut sources = new.sources(&rust.version);
+    // What Cargo still compiles there counts as out of date, so a no is not final.
+    let any_busy = sources.iter().any(|source| source.busy);
     let waiting = Instant::now();
     while let Some(at) = new.best(&mut sources, |_| true) {
         let source = sources.swap_remove(at);
         // It may be gone, when a copy failed after moving it away.
-        if let Some(own) = own.as_ref().filter(|_| debug.exists())
-            && !new.worth_replacing(&debug, own, &source)
-        {
-            return Ok(false);
+        let replaces = own.as_ref().filter(|_| debug.exists());
+        if replaces.is_some_and(|own| !new.worth_replacing(&debug, own, &source)) {
+            return Ok(if any_busy { Started::KeptForNow } else { Started::Kept });
         }
         // It may have started since they were ranked.
         let busy = source.busy || is_busy(&source.target.join("debug"));
+        if replaces.is_some() {
+            if busy {
+                return Ok(Started::KeptForNow);
+            }
+            // Before the copy, which takes a while.
+            if let Err(error) = can_move(target) {
+                log!(
+                    "a copy of {} would leave less to compile, but {error}",
+                    source.root.display()
+                );
+                return Ok(Started::KeptForNow);
+            }
+        }
         let wait = if busy {
             let next = new.best(&mut sources, |source| !source.busy).map(|at| &sources[at]);
             next.map_or(WAIT_FOR_ONLY, |next| new.worth_waiting(&source, next))
@@ -305,12 +342,16 @@ fn start(checkout: &Checkout, rust: &Rust, target: &Path) -> Result<bool> {
                         count => format!("{count} crates"),
                     },
                 );
-                return Ok(true);
+                return Ok(Started::Copied);
             }
             Err(error) => log!("did not copy {}: {error}", source.root.display()),
         }
+        // The next one would fail the same way.
+        if debug.exists() {
+            return Ok(Started::KeptForNow);
+        }
     }
-    Err("there is none".into())
+    if debug.exists() { Ok(Started::Kept) } else { Err("there is none".into()) }
 }
 
 impl New<'_> {
@@ -423,7 +464,6 @@ impl New<'_> {
             .count();
         let stale: BTreeSet<String> = source.stale.intersection(&own.compiled).cloned().collect();
         source.complete
-            && !source.busy
             // Not for one that compiles what is ready here.
             && stale.is_subset(&own.stale)
             && stale.len() + lost + WORTH_REPLACING <= own.stale.len()

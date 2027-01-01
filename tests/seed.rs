@@ -365,12 +365,19 @@ fn says(name: &str) -> String {
     format!("pub fn say() -> String {{ format!(\"{name}-{{}}\", base::say()) }}\n")
 }
 
-/// Commits what changed in the main checkout with a new lockfile, and builds it there.
+/// Commits what changed in the main checkout, with a new lockfile.
 fn move_main(main: &Path) {
     write(main.join("more/Cargo.toml"), &manifest("more", ""));
     write(main.join("more/src/lib.rs"), "");
     commit(main);
-    prewarm(main, "cargo build");
+}
+
+/// Runs `prewarm seed` while Cargo would run in `busy`, where it must copy nothing.
+fn seed_beside_cargo(tree: &Path, busy: &Path) {
+    let lock = File::open(busy.join("target/debug/.cargo-lock")).unwrap();
+    lock.lock().unwrap();
+    let (said, _) = prewarm(tree, "seed");
+    assert!(!said.contains("started"), "while Cargo runs in {}: {said}", busy.display());
 }
 
 #[test]
@@ -385,11 +392,17 @@ fn a_merge_that_leaves_most_crates_out_of_date_starts_from_where_they_compiled()
     move_main(&main);
     git(&tree, "merge -q main -m merge");
 
-    let lock = File::open(tree.join("target/debug/.cargo-lock")).unwrap();
-    lock.lock().unwrap();
-    let (said, _) = prewarm(&tree, "seed");
-    assert!(!said.contains("started"), "while Cargo runs there: {said}");
-    drop(lock);
+    // None of these is a last answer. In the first, the main checkout has yet to compile it all.
+    seed_beside_cargo(&tree, &main);
+    prewarm(&main, "cargo build");
+    seed_beside_cargo(&tree, &main);
+    seed_beside_cargo(&tree, &tree);
+    if cfg!(windows) {
+        let open = File::open(tree.join("target/debug/deps/app.exe")).unwrap();
+        let (said, _) = prewarm(&tree, "seed");
+        assert!(said.contains("is in use") && !said.contains("started"), "{said}");
+        drop(open);
+    }
     let (said, compiled) = prewarm(&tree, "cargo build");
     assert!(said.contains(&format!("started this build from {}", main.display())), "{said}");
     assert_eq!(compiled, crates(&["a", "app"]));
@@ -412,6 +425,7 @@ fn a_crate_a_branch_changed_and_compiled_stays_compiled() {
         write(main.join(name).join("src/lib.rs"), &says("new"));
     }
     move_main(&main);
+    prewarm(&main, "cargo build");
     git(&tree, "merge -q main -m merge");
     let (said, compiled) = prewarm(&tree, "cargo build");
     assert!(!said.contains("started this build"), "{said}");
@@ -431,6 +445,7 @@ fn nothing_is_copied_when_cargo_built_in_another_folder_too() {
     let new = worktree(&scratch, &main, "new");
     write(main.join("base/src/lib.rs"), "pub fn say() -> String { \"new\".into() }\n");
     move_main(&main);
+    prewarm(&main, "cargo build");
     let plain = |tree: &Path| {
         let mut cargo = program("cargo", tree);
         cargo.args(["build", "--target-dir", "target/plain"]).stderr(Stdio::null());
