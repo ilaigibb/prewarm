@@ -24,12 +24,16 @@ fn main() {
     };
     say("start");
     if name.starts_with("held") {
-        while !Path::new(&folder).join("go").exists() { sleep(Duration::from_millis(20)) }
+        // Not for ever, when the test failed.
+        for _ in 0..3000 {
+            if Path::new(&folder).join("go").exists() { break }
+            sleep(Duration::from_millis(20));
+        }
         say("end");
         return;
     }
     if name.starts_with("huge") { sleep(Duration::from_millis(300)) }
-    let code = Command::new("rustc").args(&args).status().unwrap().code().unwrap();
+    let code = Command::new(env::var("REAL").unwrap()).args(&args).status().unwrap().code().unwrap();
     say("end");
     exit(code)
 }
@@ -39,6 +43,8 @@ struct Gate {
     scratch: Scratch,
     folder: PathBuf,
     rustc: PathBuf,
+    /// Windows looks for `rustc` beside the program that starts it first, which is the one above.
+    real: PathBuf,
 }
 
 impl Gate {
@@ -52,13 +58,20 @@ impl Gate {
         let made =
             Command::new("rustc").arg(scratch.folder("fake.rs")).arg("-o").arg(&rustc).status();
         assert!(made.unwrap().success());
-        Self { scratch, folder, rustc }
+        let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output().unwrap().stdout;
+        let real = Path::new(String::from_utf8(sysroot).unwrap().trim()).join("bin/rustc");
+        Self { scratch, folder, rustc, real }
     }
 
     fn start(&self, folder: &Path, args: &[&str]) -> Child {
         program(env!("CARGO_BIN_EXE_prewarm"), folder)
             .args(args)
-            .envs([("PREWARM_GATE", &self.folder), ("RUSTC", &self.rustc), ("SAID", &self.folder)])
+            .envs([
+                ("PREWARM_GATE", &self.folder),
+                ("RUSTC", &self.rustc),
+                ("REAL", &self.real),
+                ("SAID", &self.folder),
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
