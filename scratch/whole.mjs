@@ -7,9 +7,9 @@ const here = import.meta.dirname, out = path.join(process.env.RUNNER_TEMP, 'logs
 const plan = JSON.parse(fs.readFileSync(path.join(here, 'plan.json'), 'utf8')), names = Object.keys(plan.variants)
 const projects = {
 	ripgrep: { from: ['https://github.com/BurntSushi/ripgrep', '14.1.1'], edit: 'crates/core/main.rs', rounds: 3, release: true },
-	'rust-analyzer': { from: ['https://github.com/rust-lang/rust-analyzer', '2026-06-01'], edit: 'crates/hir/src/lib.rs', rounds: 1, pick: ['-p', 'rust-analyzer'] },
+	'rust-analyzer': { from: ['https://github.com/rust-lang/rust-analyzer', '2026-06-01'], edit: 'crates/hir/src/lib.rs', rounds: 1, edits: 4, pick: ['-p', 'rust-analyzer'] },
 	// The workflow has put it in place, with its generated files.
-	amberite: { edit: 'packages/engine/src/lib.rs', rounds: 1, pick: ['-p', 'amberite-core'] },
+	amberite: { edit: 'packages/engine/src/lib.rs', rounds: 1, edits: 4, pick: ['-p', 'amberite-core'] },
 }
 const project = process.env.EXP_PROJECT, p = projects[project], dir = `C:/p/${project}`
 fs.mkdirSync(out, { recursive: true })
@@ -29,16 +29,19 @@ const run = (name, what, round, args) => {
 	console.log(`${what}, round ${round}, ${name}: ${m.total} s, ${m.cpu} s of CPU (${m.kernel} in Windows), ${m.ram} GB of RAM, ${m.commit} GB committed${m.ok ? '' : ' FAILED'}`)
 }
 const clean = (name) => fs.rmSync(`C:/t/${name.replaceAll(' ', '-')}`, { recursive: true, force: true })
+const want = (w) => process.env.EXP_WHAT.split(',').includes(w)
 const inTurns = (n) => names.map((_, i) => names[(i + n) % names.length])
 for (let round = 1; round <= (p.rounds ?? plan.rounds); round++) {
-	for (const n of inTurns(round)) { clean(n); run(n, 'check', round, ['check']) }
-	for (const n of inTurns(round + 1)) { clean(n); run(n, 'build', round, ['build']) }
-	for (const n of inTurns(round)) run(n, 'nothing changed', round, ['build'])
-	for (let k = 0; k < 2; k++) {
-		fs.appendFileSync(path.join(dir, p.edit), `\n#[allow(dead_code)]\nfn probe_${round}_${k}() -> usize { ${round * 10 + k} }\n`)
-		for (const n of inTurns(round + k)) run(n, 'edit', round * 10 + k, ['build'])
+	if (want('check')) for (const n of inTurns(round)) { clean(n); run(n, 'check', round, ['check']) }
+	if (want('build')) {
+		for (const n of inTurns(round + 1)) { clean(n); run(n, 'build', round, ['build']) }
+		for (const n of inTurns(round)) run(n, 'nothing changed', round, ['build'])
+		for (let k = 0; k < (p.edits ?? 2); k++) {
+			fs.appendFileSync(path.join(dir, p.edit), `\n#[allow(dead_code)]\nfn probe_${round}_${k}() -> usize { ${round * 10 + k} }\n`)
+			for (const n of inTurns(round + k)) run(n, 'edit', round * 10 + k, ['build'])
+		}
 	}
-	if (p.release) for (const n of inTurns(round)) { clean(n); run(n, 'release', round, ['build', '--release']) }
+	if (p.release && want('release')) for (const n of inTurns(round)) { clean(n); run(n, 'release', round, ['build', '--release']) }
 }
 const mid = (l) => l.sort((a, b) => a - b)[l.length >> 1]
 console.log('\nMedians: seconds | CPU | kernel | RAM GB | commit GB, and against the first')

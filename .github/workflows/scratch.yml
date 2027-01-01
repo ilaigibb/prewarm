@@ -16,10 +16,18 @@ jobs:
     timeout-minutes: 240
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
-        project: [ripgrep, rust-analyzer, amberite]
+        include:
+          - { project: ripgrep, what: 'check,build' }
+          - { project: ripgrep, what: 'release' }
+          - { project: rust-analyzer, what: 'check' }
+          - { project: rust-analyzer, what: 'build' }
+          - { project: amberite, what: 'check' }
+          - { project: amberite, what: 'build' }
     env:
       EXP_PROJECT: ${{ matrix.project }}
+      EXP_WHAT: ${{ matrix.what }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -58,6 +66,6 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !cancelled() }}
         with:
-          name: logs-${{ matrix.project }}
+          name: logs-${{ strategy.job-index }}
           path: ${{ runner.temp }}/logs
           retention-days: 30

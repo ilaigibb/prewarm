@@ -1,9 +1,44 @@
 {
-	"builds": { "par": "53186998142", "mi-lto": "53186998142" },
-	"rounds": 1,
-	"variants": {
-		"official": {},
-		"ours": { "build": "par", "env": { "RUSTC_FRONT_JOBS": "4", "RUSTC_MEM_MAP": "1", "RUSTC_MEM_MIR": "1", "RUSTC_MEM_ORDER": "1", "RUSTC_MEM_CHECK": "1" } },
-		"ours mi": { "build": "mi-lto", "env": { "RUSTC_FRONT_JOBS": "4", "RUSTC_MEM_MAP": "1", "RUSTC_MEM_MIR": "1", "RUSTC_MEM_ORDER": "1", "RUSTC_MEM_CHECK": "1" } }
-	}
+ "builds": {
+  "par": "53193471382",
+  "mi-lto": "53193471382"
+ },
+ "rounds": 1,
+ "variants": {
+  "official": {},
+  "par": {
+   "build": "par",
+   "env": {
+    "RUSTC_MEM_MAP": "1",
+    "RUSTC_MEM_MIR": "1",
+    "RUSTC_MEM_ORDER": "1",
+    "RUSTC_MEM_CHECK": "1",
+    "RUSTC_PAR_CGU": "1",
+    "RUSTC_FRONT_JOBS": "4"
+   }
+  },
+  "mi": {
+   "build": "mi-lto",
+   "env": {
+    "RUSTC_MEM_MAP": "1",
+    "RUSTC_MEM_MIR": "1",
+    "RUSTC_MEM_ORDER": "1",
+    "RUSTC_MEM_CHECK": "1",
+    "RUSTC_PAR_CGU": "1",
+    "RUSTC_FRONT_JOBS": "4"
+   }
+  },
+  "mi purge 0": {
+   "build": "mi-lto",
+   "env": {
+    "RUSTC_MEM_MAP": "1",
+    "RUSTC_MEM_MIR": "1",
+    "RUSTC_MEM_ORDER": "1",
+    "RUSTC_MEM_CHECK": "1",
+    "RUSTC_PAR_CGU": "1",
+    "RUSTC_FRONT_JOBS": "4",
+    "MIMALLOC_PURGE_DELAY": "0"
+   }
+  }
+ }
 }
