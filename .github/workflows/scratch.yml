@@ -1,0 +1,39 @@
+name: Scratch, huge crates take turns
+on:
+  push:
+    branches: [scratch/gate]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-gate
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  measure:
+    runs-on: windows-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: amberitedev/code
+          ref: 9c70452172beba3a8b252f72ce8240df99201684
+          path: a
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: prewarm
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: a/.nvmrc
+      - run: Set-MpPreference -DisableRealtimeMonitoring $true
+        shell: pwsh
+      - run: |
+          corepack enable
+          cd a && rustup toolchain install && git worktree add -q --detach ../b && cd ../b && git submodule update -q --init packages/effect-rs
+          for d in ../a ../b; do (cd $d && pnpm install --frozen-lockfile --filter . --filter '@amberite/contracts...' --filter '@rsfx/codegen...'); done
+          cd ../prewarm && cargo +1.99.1 build --release --locked
+      - run: df -h && cd a && node ../prewarm/scratch/gate.mjs ../prewarm/target/release/prewarm.exe ../b
