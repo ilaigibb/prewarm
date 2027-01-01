@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Build 1.99.1 with the patch, under the names of the official one
+      - name: Build 1.99.1 with the patch
         run: |
           git clone -q --depth 1 --branch 1.99.1 https://github.com/rust-lang/rust "$HOME/r" &
           rustup toolchain install 1.99.1 --profile minimal -c rustfmt && rustup toolchain install 1.98.0 --profile minimal; wait
@@ -44,8 +44,7 @@ jobs:
           incremental = false
           T
           env -u GITHUB_ACTIONS -u CI python3 x.py build compiler --stage 1
-          ls -la build/host/stage1/lib/ "$sys/lib/"
-          mkdir /tmp/out && cp build/host/stage1/lib/librustc_driver-*.so /tmp/out/ && test -f "$sys/lib/$(ls /tmp/out)"
+          mkdir -p /tmp/out/bin /tmp/out/lib && cp build/host/stage1/bin/rustc /tmp/out/bin/ && cp build/host/stage1/lib/librustc_driver-*.so /tmp/out/lib/
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: driver
@@ -73,17 +72,13 @@ jobs:
           node-version-file: .nvmrc
       - run: |
           mkdir -p /tmp/exp && chmod +x experiment/scratch/*.sh
-          (sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev libseccomp-dev pkg-config libssl-dev time binutils) > /tmp/apt.txt 2>&1 &
+          (sudo apt-get update -q && sudo apt-get install -yq libdbus-1-dev libseccomp-dev pkg-config libssl-dev time binutils libjemalloc2) > /tmp/apt.txt 2>&1 &
           (corepack enable && pnpm install --frozen-lockfile --filter . --filter '@amberite/contracts...' --filter '@rsfx/codegen...') &
-          rustup toolchain install 1.99.1 --profile minimal -c rustc-dev -c llvm-tools
+          rustup toolchain install 1.99.1 --profile minimal
           wait
-      - name: Build what engine needs, and the profiling driver
+      - name: Build what engine needs
         run: |
           export RUSTUP_TOOLCHAIN=1.99.1
-          (cd experiment/scratch/heap && RUSTC_BOOTSTRAP=1 RUSTFLAGS="-C link-args=-Wl,-rpath,$(rustc --print sysroot)/lib" cargo build --release --target-dir /tmp/heap-target)
-          mkdir -p /tmp/try && echo 'pub fn a() {}' > /tmp/try/a.rs
-          HEAP_DIR=/tmp/try MALLOC_CONF=prof:true,prof_active:true,lg_prof_sample:18 /tmp/heap-target/release/heap-rustc --crate-type lib --out-dir /tmp/try /tmp/try/a.rs
-          grep -v ' 0 0 0' /tmp/try/live.txt | head -3 | grep . || { echo 'jemalloc is not in use'; exit 1; }
           export RUSTC_WRAPPER=$PWD/experiment/scratch/save.sh CARGO_INCREMENTAL=1 CARGO_TARGET_DIR=/tmp/t SQLX_OFFLINE=true
           # The first build of a fresh checkout only generates the contracts, and fails.
           cargo build --locked --package engine --no-default-features --lib > /tmp/first.txt 2>&1 || grep -m1 'Fix: build again' /tmp/first.txt
@@ -99,10 +94,19 @@ jobs:
       - name: Replay
         run: |
           export RUSTUP_TOOLCHAIN=1.99.1
-          cp -r "$(rustc --print sysroot)" /tmp/ours && cp /tmp/driver/librustc_driver-*.so /tmp/ours/lib/
-          export LD_LIBRARY_PATH=/tmp/ours/lib RUSTC_MEM_MIR=1 RUSTC_MEM_ORDER=1 RUSTC_MEM_CHECK=1 RUSTC_PAR_CGU=1
-          r=experiment/scratch/replay.sh
-          for what in lib test; do RUSTC_BIN=/tmp/heap-target/release/heap-rustc WANT_HEAP=1 WANT_CONF=prof:true,prof_active:true,lg_prof_sample:18 $r $what heap -Ztime-passes -Zunstable-options --jobs-frontend=4; done
+          cp -r "$(rustc --print sysroot)" /tmp/ours && rm /tmp/ours/lib/librustc_driver-*.so && cp -r /tmp/driver/. /tmp/ours/ && chmod +x /tmp/ours/bin/rustc && /tmp/ours/bin/rustc -vV
+          export RUSTC_MEM_MIR=1 RUSTC_MEM_ORDER=1 RUSTC_MEM_CHECK=1 RUSTC_BIN=/tmp/ours/bin/rustc r=experiment/scratch/replay.sh
+          for what in lib test; do
+            $r $what time -Ztime-passes -Zunstable-options --jobs-frontend=4
+            # Every 512 MB that is asked for, what is live goes to a file. The largest of them is the peak.
+            out=/tmp/exp/out/$what-heap; mkdir -p $out
+            WANT_LOAD=$(ls /usr/lib/x86_64-linux-gnu/libjemalloc.so.2) WANT_HEAP=1 WANT_CONF=prof:true,prof_active:true,lg_prof_sample:18,lg_prof_interval:29,prof_prefix:$out/p $r $what heap -Ztime-passes -Zunstable-options --jobs-frontend=4
+            ls $out | wc -l; du -sh $out
+            node -e "
+              const fs = require('fs'), d = '$out/', all = fs.readdirSync(d).filter((f) => f.endsWith('.heap')).map((f) => [f, Number(fs.readFileSync(d + f, 'utf8').match(/t\\*: \\d+: (\\d+)/)[1]), fs.statSync(d + f).mtimeMs])
+              all.sort((a, b) => a[2] - b[2]); const t0 = all[0][2]; for (const a of all) console.log(((a[2] - t0) / 1000).toFixed(1), 's', (a[1] / 2 ** 20).toFixed(0), 'MB')
+              all.sort((a, b) => b[1] - a[1]); all.forEach((a, i) => i ? fs.rmSync(d + a[0]) : fs.renameSync(d + a[0], d + 'peak.heap'))"
+          done
           for d in /tmp/exp/out/*-heap*; do node experiment/scratch/symbols.mjs $d || true; done
       - if: ${{ !cancelled() }}
         run: cd /tmp/exp/out && tar caf /tmp/heap.tar.gz . && ls -la /tmp/heap.tar.gz
