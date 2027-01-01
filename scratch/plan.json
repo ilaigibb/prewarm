@@ -1,52 +1,56 @@
 {
-	"prepared": "53176354147",
-	"builds": {
-		"par": "53183823677",
-		"mi": "53183823677"
-	},
-	"rounds": 4,
-	"variants": {
-		"official": {
-			"flags": [
-				"-Ztime-passes"
-			]
-		},
-		"win heap": {
-			"rustc": "C:/c/par/bin/rustc.exe",
-			"flags": [
-				"-Ztime-passes"
-			],
-			"env": {
-				"RUSTC_MEM_MAP": "1",
-				"RUSTC_MEM_MIR": "1",
-				"RUSTC_MEM_ORDER": "1",
-				"RUSTC_MEM_CHECK": "1"
-			}
-		},
-		"mi": {
-			"rustc": "C:/c/mi/bin/rustc.exe",
-			"flags": [
-				"-Ztime-passes"
-			],
-			"env": {
-				"RUSTC_MEM_MAP": "1",
-				"RUSTC_MEM_MIR": "1",
-				"RUSTC_MEM_ORDER": "1",
-				"RUSTC_MEM_CHECK": "1"
-			}
-		},
-		"mi par": {
-			"rustc": "C:/c/mi/bin/rustc.exe",
-			"flags": [
-				"-Ztime-passes"
-			],
-			"env": {
-				"RUSTC_MEM_MAP": "1",
-				"RUSTC_MEM_MIR": "1",
-				"RUSTC_MEM_ORDER": "1",
-				"RUSTC_MEM_CHECK": "1",
-				"RUSTC_PAR_CGU": "1"
-			}
-		}
-	}
+ "prepared": "53176354147",
+ "builds": {
+  "par": "53183823677",
+  "mi": "53183823677"
+ },
+ "rounds": 4,
+ "variants": {
+  "official": {
+   "flags": [
+    "-Ztime-passes"
+   ]
+  },
+  "256": {
+   "rustc": "C:/c/mi/bin/rustc.exe",
+   "flags": [
+    "-Ztime-passes"
+   ],
+   "env": {
+    "RUSTC_MEM_MAP": "1",
+    "RUSTC_MEM_MIR": "1",
+    "RUSTC_MEM_ORDER": "1",
+    "RUSTC_MEM_CHECK": "1",
+    "RUSTC_PAR_CGU": "1"
+   }
+  },
+  "512": {
+   "rustc": "C:/c/mi/bin/rustc.exe",
+   "flags": [
+    "-Ztime-passes",
+    "-Ccodegen-units=512"
+   ],
+   "env": {
+    "RUSTC_MEM_MAP": "1",
+    "RUSTC_MEM_MIR": "1",
+    "RUSTC_MEM_ORDER": "1",
+    "RUSTC_MEM_CHECK": "1",
+    "RUSTC_PAR_CGU": "1"
+   }
+  },
+  "1024": {
+   "rustc": "C:/c/mi/bin/rustc.exe",
+   "flags": [
+    "-Ztime-passes",
+    "-Ccodegen-units=1024"
+   ],
+   "env": {
+    "RUSTC_MEM_MAP": "1",
+    "RUSTC_MEM_MIR": "1",
+    "RUSTC_MEM_ORDER": "1",
+    "RUSTC_MEM_CHECK": "1",
+    "RUSTC_PAR_CGU": "1"
+   }
+  }
+ }
 }

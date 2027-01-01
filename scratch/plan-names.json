@@ -1,0 +1,17 @@
+{
+ "prepared": "53176354147",
+ "builds": {
+  "par": "53183823677",
+  "mi": "53183823677"
+ },
+ "rounds": 1,
+ "variants": {
+  "names": {
+   "flags": [
+    "-Ztime-passes",
+    "-Zhuman-readable-cgu-names",
+    "-Zprint-mono-items=yes"
+   ]
+  }
+ }
+}

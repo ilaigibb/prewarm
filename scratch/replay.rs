@@ -34,7 +34,7 @@ fn replay(given: &[String]) {
     for v in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] { c.env_remove(v); }
     for (k, v) in env::vars() { if k == "TMP" || k == "TEMP" || k.starts_with("RUSTC_MEM") || k.starts_with("RUSTC_PAR") || k.starts_with("RUSTC_FRONT") || k.starts_with("MIMALLOC") { c.env(k, v); } }
     c.env("CARGO_MAKEFLAGS", format!("-j{jobs} --jobserver-fds={name} --jobserver-auth={name}"));
-    c.env("RUSTC_BOOTSTRAP", "1").stderr(Stdio::piped()).stdout(Stdio::null());
+    c.env("RUSTC_BOOTSTRAP", "1").stderr(Stdio::piped()).stdout(env::var("EXP_STDOUT").map_or_else(|_| Stdio::null(), |file| fs::File::create(file).unwrap().into()));
     let t = Instant::now(); let mut child = c.spawn().unwrap();
     let (mut front, mut said) = (0.0, vec![]);
     for line in BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok) {

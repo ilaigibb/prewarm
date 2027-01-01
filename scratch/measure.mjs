@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 const here = import.meta.dirname, dir = process.env.RUNNER_TEMP, tool = path.join(dir, 'replay.exe'), rust = 'packages/engine/src/rpc/worlds.rs'
-const plan = JSON.parse(fs.readFileSync(path.join(here, 'plan.json'), 'utf8')), names = Object.keys(plan.variants), logs = path.join(dir, 'logs')
+const plan = JSON.parse(fs.readFileSync(path.join(here, process.env.EXP_PLAN ?? 'plan.json'), 'utf8')), names = Object.keys(plan.variants), logs = path.join(dir, 'logs')
 fs.mkdirSync(logs, { recursive: true })
 const run = (cmd, args, env = {}) => spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 1e9, env: { ...process.env, ...env } })
 const must = (cmd, args, env) => { const r = run(cmd, args, env); if (r.status !== 0) { console.log(cmd, args.join(' '), r.error ?? '', r.stdout?.slice(-3000), r.stderr?.slice(-6000)); process.exit(1) } return r.stdout }
@@ -24,7 +24,12 @@ const compile = (name, unit, what, round, clean) => {
 	if (clean) fresh(inc)
 	fs.mkdirSync(out, { recursive: true })
 	const said = path.join(logs, `${what.replaceAll(' ', '-')}-${round}-${name}.txt`)
-	const r = run(tool, ['replay', path.join(dir, `${unit}.txt`), '-Zunstable-options', `--jobs-frontend=${v.front ?? 4}`, ...(v.flags ?? [])], { EXP_INC: inc, EXP_OUT: out, EXP_JOBS: '4', EXP_SAID: said, ...(v.rustc ? { EXP_RUSTC: v.rustc } : {}), ...v.env })
+	const started = performance.now(), r_ms = () => performance.now() - started + 500
+	const r = run(tool, ['replay', path.join(dir, `${unit}.txt`), '-Zunstable-options', `--jobs-frontend=${v.front ?? 4}`, ...(v.flags ?? [])], { EXP_INC: inc, EXP_OUT: out, EXP_JOBS: '4', EXP_SAID: said, ...(name === 'names' ? { EXP_STDOUT: said.replace('.txt', '.stdout.txt') } : {}), ...(v.rustc ? { EXP_RUSTC: v.rustc } : {}), ...v.env })
+	if (name === 'names') {
+		const into = path.join(inc, fs.readdirSync(inc)[0]), now = path.join(into, fs.readdirSync(into).filter((f) => !f.endsWith('.lock')).sort().at(-1))
+		fs.writeFileSync(said.replace('.txt', '.files.txt'), fs.readdirSync(now).map((f) => { const s = fs.statSync(path.join(now, f)); return `${Date.now() - s.mtimeMs < r_ms() ? 'new' : 'old'} ${s.size} ${f}` }).join('\n'))
+	}
 	const m = JSON.parse(r.stdout.trim().split('\n').at(-1))
 	if (!m.ok) console.log(r.stderr)
 	results.push({ name, what, round, ...m })
