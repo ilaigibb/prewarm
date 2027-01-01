@@ -1,17 +1,58 @@
 name: Scratch, rustc heap
 on:
   push:
-    branches: [scratch/rustc-memory]
+    branches: [scratch/fast-heap]
 permissions:
   contents: read
 concurrency:
-  group: scratch-rustc-memory
+  group: scratch-fast-heap
   cancel-in-progress: true
 defaults:
   run:
     shell: bash
 jobs:
+  compiler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build 1.99.1 with the patch, under the names of the official one
+        run: |
+          git clone -q --depth 1 --branch 1.99.1 https://github.com/rust-lang/rust "$HOME/r" &
+          rustup toolchain install 1.99.1 --profile minimal -c rustfmt && rustup toolchain install 1.98.0 --profile minimal; wait
+          cd "$HOME/r" && git apply "$GITHUB_WORKSPACE/scratch/patches/par.diff"
+          sed -i 's/^            "bootstrap".to_string()$/            self.config.channel.to_string()/' src/bootstrap/src/core/builder/cargo.rs
+          sys=$(rustc +1.99.1 --print sysroot); old=$(rustc +1.98.0 --print sysroot)
+          cat > bootstrap.toml <<T
+          change-id = "ignore"
+          [llvm]
+          download-ci-llvm = true
+          [build]
+          docs = false
+          rustc = "$sys/bin/rustc"
+          cargo = "$old/bin/cargo"
+          rustfmt = "$sys/bin/rustfmt"
+          local-rebuild = true
+          [rust]
+          deny-warnings = false
+          channel = "stable"
+          codegen-units = 16
+          lto = "off"
+          debuginfo-level = 0
+          incremental = false
+          T
+          env -u GITHUB_ACTIONS -u CI python3 x.py build compiler --stage 1
+          ls -la build/host/stage1/lib/ "$sys/lib/"
+          mkdir /tmp/out && cp build/host/stage1/lib/librustc_driver-*.so /tmp/out/ && test -f "$sys/lib/$(ls /tmp/out)"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: driver
+          path: /tmp/out
+          retention-days: 14
   heap:
+    needs: compiler
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -51,14 +92,17 @@ jobs:
           unset RUSTC_WRAPPER
           test -f /tmp/exp/lib.sh && test -f /tmp/exp/test.sh
           ls -la /tmp/exp; df -h /tmp; free -m
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: driver
+          path: /tmp/driver
       - name: Replay
         run: |
           export RUSTUP_TOOLCHAIN=1.99.1
-          off=$(rustc --print sysroot)/bin/rustc; mine=/tmp/heap-target/release/heap-rustc; r=experiment/scratch/replay.sh
-          for what in lib test; do RUSTC_BIN=$off $r $what official -Ztime-passes; done
-          for what in lib test; do RUSTC_BIN=$mine WANT_HEAP=1 WANT_CONF=prof:true,prof_active:true,lg_prof_sample:18 $r $what heap -Ztime-passes; done
-          RUSTC_BIN=$mine WANT_HEAP=1 WANT_CONF=prof:true,prof_active:true,lg_prof_sample:18 $r test heap4 -Ztime-passes -Zunstable-options --jobs-frontend=4
-          RUSTC_BIN=$off $r lib stats -Zmeta-stats -Zinput-stats -Zincremental-info -Zquery-dep-graph || true
+          cp -r "$(rustc --print sysroot)" /tmp/ours && cp /tmp/driver/librustc_driver-*.so /tmp/ours/lib/
+          export LD_LIBRARY_PATH=/tmp/ours/lib RUSTC_MEM_MIR=1 RUSTC_MEM_ORDER=1 RUSTC_MEM_CHECK=1 RUSTC_PAR_CGU=1
+          r=experiment/scratch/replay.sh
+          for what in lib test; do RUSTC_BIN=/tmp/heap-target/release/heap-rustc WANT_HEAP=1 WANT_CONF=prof:true,prof_active:true,lg_prof_sample:18 $r $what heap -Ztime-passes -Zunstable-options --jobs-frontend=4; done
           for d in /tmp/exp/out/*-heap*; do node experiment/scratch/symbols.mjs $d || true; done
       - if: ${{ !cancelled() }}
         run: cd /tmp/exp/out && tar caf /tmp/heap.tar.gz . && ls -la /tmp/heap.tar.gz
