@@ -27,6 +27,8 @@ const clean = () => {
 let edits = 0
 const edit = () => fs.writeFileSync(rust, fs.readFileSync(rust, 'utf8').replace('-> ServerStatus {\n', `-> ServerStatus {\n    std::hint::black_box(${++edits}u32);\n`))
 
+// The first build of a fresh checkout only generates the contracts, and fails.
+run('cargo', ['build', '--locked', '--package', 'shared'], base)
 build('everything, with other crates')
 for (const [round, jobs] of [[1, 4], [2, 4], [3, 3], [4, 5]]) {
 	clean()
