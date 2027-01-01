@@ -550,6 +550,98 @@ index d64a5862..e88c4821 100644
          unsafe { memmap2::MmapOptions::new().map_copy_read_only(&file).map(Mmap) }
      }
  }
+diff --git a/compiler/rustc_data_structures/src/sync.rs b/compiler/rustc_data_structures/src/sync.rs
+index 85e030c8..6fbe3615 100644
+--- a/compiler/rustc_data_structures/src/sync.rs
++++ b/compiler/rustc_data_structures/src/sync.rs
+@@ -38,7 +38,7 @@
+     FromDyn, check_dyn_thread_safe, is_dyn_thread_safe, set_dyn_thread_safe_mode,
+ };
+ pub use self::parallel::{
+-    broadcast, par_fns, par_for_each_in, par_for_each_slice, par_join, par_map, parallel_guard,
++    Share, broadcast, par_fns, par_for_each_in, par_for_each_slice, par_join, par_map, par_walk, parallel_guard,
+     spawn, try_par_for_each_in,
+ };
+ pub use self::vec::{AppendOnlyIndexVec, AppendOnlyVec};
+diff --git a/compiler/rustc_data_structures/src/sync/parallel.rs b/compiler/rustc_data_structures/src/sync/parallel.rs
+index f8ddde42..d2bb8ea0 100644
+--- a/compiler/rustc_data_structures/src/sync/parallel.rs
++++ b/compiler/rustc_data_structures/src/sync/parallel.rs
+@@ -3,6 +3,7 @@
+ 
+ use std::any::Any;
+ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
++use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+ use parking_lot::Mutex;
+ 
+@@ -169,6 +170,66 @@ fn par_slice<I: DynSend>(
+     });
+ }
+ 
++/// How the running part of a [`par_walk`] passes work on.
++pub trait Share<T> {
++    /// Whether nothing is waiting for an idle thread. Always `false` in the serial compiler.
++    fn wanted(&self) -> bool;
++    fn give(&self, work: T);
++}
++
++/// Runs `walk` on `start`, for work that is only found while walking, such as a graph. Whenever
++/// [`Share::wanted`], `walk` should give away part of what it still has to do, which then runs as a
++/// `walk` of its own. Keeps one such part ready at a time, so there are few of them.
++pub fn par_walk<T: DynSend>(start: T, walk: impl Fn(T, &dyn Share<T>) + DynSync + DynSend) {
++    struct Serial;
++    impl<T> Share<T> for Serial {
++        fn wanted(&self) -> bool {
++            false
++        }
++        fn give(&self, _: T) {
++            unreachable!("nobody wants it")
++        }
++    }
++
++    struct Parallel<'a, 'scope, F> {
++        scope: &'a rustc_thread_pool::Scope<'scope>,
++        walk: &'scope FromDyn<F>,
++        guard: &'scope ParallelGuard,
++        waiting: &'scope AtomicUsize,
++    }
++    impl<'scope, T: DynSend + 'scope, F> Share<T> for Parallel<'_, 'scope, F>
++    where
++        F: Fn(T, &dyn Share<T>) + DynSync + DynSend,
++    {
++        fn wanted(&self) -> bool {
++            self.waiting.load(Ordering::Relaxed) == 0
++        }
++        fn give(&self, work: T) {
++            let &Parallel { walk, guard, waiting, .. } = self;
++            let work = walk.derive(work);
++            waiting.fetch_add(1, Ordering::Relaxed);
++            self.scope.spawn(move |scope| {
++                waiting.fetch_sub(1, Ordering::Relaxed);
++                let work = work.into_inner();
++                guard.run(|| walk(work, &Parallel { scope, walk, guard, waiting }));
++            });
++        }
++    }
++
++    parallel_guard(|guard| {
++        if let Some(proof) = mode::check_dyn_thread_safe() {
++            let (walk, waiting) = (&proof.derive(walk), &AtomicUsize::new(0));
++            let start = proof.derive(start);
++            rustc_thread_pool::scope(|scope| {
++                let start = start.into_inner();
++                guard.run(|| walk(start, &Parallel { scope, walk, guard, waiting }));
++            });
++        } else {
++            guard.run(|| walk(start, &Serial));
++        }
++    });
++}
++
+ pub fn par_for_each_in<I: DynSend, T: IntoIterator<Item = I>>(
+     t: T,
+     for_each: impl Fn(&I) + DynSync + DynSend,
 diff --git a/compiler/rustc_driver_impl/Cargo.toml b/compiler/rustc_driver_impl/Cargo.toml
 index 6ebd1914..d71affdd 100644
 --- a/compiler/rustc_driver_impl/Cargo.toml
@@ -634,18 +726,62 @@ index 00000000..e6f3860f
 +    unsafe { libmimalloc_sys::mi_strndup(s, n) }
 +}
 diff --git a/compiler/rustc_hir_analysis/src/lib.rs b/compiler/rustc_hir_analysis/src/lib.rs
-index 572200db..3c2666e8 100644
+index 572200db..3268b84d 100644
 --- a/compiler/rustc_hir_analysis/src/lib.rs
 +++ b/compiler/rustc_hir_analysis/src/lib.rs
-@@ -82,6 +82,7 @@
+@@ -82,8 +82,10 @@
  mod variance;
  
  use rustc_abi::{CVariadicStatus, ExternAbi};
 +use rustc_data_structures::sync::par_for_each_in;
  use rustc_hir as hir;
  use rustc_hir::def::DefKind;
++use rustc_hir::def_id::LocalDefId;
  use rustc_middle::mir::interpret::GlobalId;
-@@ -155,9 +156,9 @@ pub fn check_crate(tcx: TyCtxt<'_>) {
+ use rustc_middle::query::Providers;
+ use rustc_middle::ty::{Const, Ty, TyCtxt};
+@@ -145,9 +147,40 @@ pub fn provide(providers: &mut Providers) {
+     };
+ }
+ 
++/// Whether an opaque type has a function body, or a type alias, that defines it.
++fn has_hidden_type(tcx: TyCtxt<'_>, id: LocalDefId) -> bool {
++    match tcx.hir_node_by_def_id(id).expect_opaque_ty().origin {
++        hir::OpaqueTyOrigin::FnReturn {
++            parent,
++            in_trait_or_impl: Some(hir::RpitContext::Trait),
++        }
++        | hir::OpaqueTyOrigin::AsyncFn {
++            parent,
++            in_trait_or_impl: Some(hir::RpitContext::Trait),
++        } => tcx.hir_node_by_def_id(parent).body_id().is_some(),
++        hir::OpaqueTyOrigin::FnReturn { .. }
++        | hir::OpaqueTyOrigin::AsyncFn { .. }
++        | hir::OpaqueTyOrigin::TyAlias { .. } => true,
++    }
++}
++
+ pub fn check_crate(tcx: TyCtxt<'_>) {
+     let _prof_timer = tcx.sess.timer("type_check_crate");
+ 
++    // `effective_visibilities` asks for the hidden type of every opaque type, one after the other,
++    // and needs the whole function to be checked for each. The well-formedness checks of trait impls
++    // ask for it early, so without this nearly all threads wait for the one that is in there.
++    if rustc_data_structures::sync::is_dyn_thread_safe() {
++        tcx.sess.time("hidden_types", || {
++            let _: Result<(), ErrorGuaranteed> = tcx.hir_crate_items(()).par_opaques(|id| {
++                if has_hidden_type(tcx, id) {
++                    tcx.ensure_ok().type_of(id);
++                }
++                Ok(())
++            });
++        });
++    }
++
+     tcx.sess.time("coherence_checking", || {
+         // When discarding query call results, use an explicit type to indicate
+         // what we are intending to discard, to help future type-based refactoring.
+@@ -155,9 +188,9 @@ pub fn check_crate(tcx: TyCtxt<'_>) {
  
          let _: R = tcx.ensure_result().check_type_wf(());
  
@@ -1241,6 +1377,231 @@ index 5309e35b..94cbf7cf 100644
  /// Query provider for `incoherent_impls`.
  pub(super) fn incoherent_impls_provider(tcx: TyCtxt<'_>, simp: SimplifiedType) -> &[DefId] {
      if let Some(def_id) = simp.def()
+diff --git a/compiler/rustc_mir_transform/src/lib.rs b/compiler/rustc_mir_transform/src/lib.rs
+index d2dd77c9..cb4deb65 100644
+--- a/compiler/rustc_mir_transform/src/lib.rs
++++ b/compiler/rustc_mir_transform/src/lib.rs
+@@ -820,9 +820,29 @@ fn inner_optimized_mir(tcx: TyCtxt<'_>, did: LocalDefId) -> Body<'_> {
+ 
+     run_optimization_passes(tcx, &mut body);
+ 
++    drop_spare_capacity(&mut body);
+     body
+ }
+ 
++/// An optimized body lives until the end of codegen, and together they are the largest thing in
++/// memory. Most blocks hold one or two statements, in a list that has room for four.
++fn drop_spare_capacity(body: &mut Body<'_>) {
++    for block in body.basic_blocks.as_mut_preserves_cfg() {
++        block.statements.shrink_to_fit();
++    }
++    body.local_decls.shrink_to_fit();
++    body.source_scopes.shrink_to_fit();
++    body.var_debug_info.shrink_to_fit();
++    if let Some(coroutine) = &mut body.coroutine {
++        let drops = [
++            &mut coroutine.coroutine_drop,
++            &mut coroutine.coroutine_drop_async,
++            &mut coroutine.coroutine_drop_proxy_async,
++        ];
++        drops.into_iter().flatten().for_each(drop_spare_capacity);
++    }
++}
++
+ /// Fetch all the promoteds of an item and prepare their MIR bodies to be ready for
+ /// constant evaluation once all generic parameters become known.
+ fn promoted_mir(tcx: TyCtxt<'_>, def: LocalDefId) -> &IndexVec<Promoted, Body<'_>> {
+diff --git a/compiler/rustc_monomorphize/src/collector.rs b/compiler/rustc_monomorphize/src/collector.rs
+index 5d7820df..62265ef6 100644
+--- a/compiler/rustc_monomorphize/src/collector.rs
++++ b/compiler/rustc_monomorphize/src/collector.rs
+@@ -210,7 +210,7 @@
+ 
+ use rustc_data_structures::Limit;
+ use rustc_data_structures::fx::FxIndexMap;
+-use rustc_data_structures::sync::{Lock, par_for_each_in};
++use rustc_data_structures::sync::{Lock, Share, par_walk};
+ use rustc_data_structures::unord::{UnordMap, UnordSet};
+ use rustc_hir as hir;
+ use rustc_hir::attrs::InlineAttr;
+@@ -351,38 +351,88 @@ fn extend<I>(&mut self, iter: I)
+     }
+ }
+ 
+-fn collect_items_root<'tcx>(
+-    tcx: TyCtxt<'tcx>,
+-    starting_item: Spanned<MonoItem<'tcx>>,
+-    state: &SharedState<'tcx>,
+-    recursion_limit: Limit,
+-) {
+-    if !state.visited.lock().insert(starting_item.node) {
+-        // We've been here already, no need to search again.
+-        return;
++enum Step<'tcx> {
++    /// Collect a root, unless something already got there.
++    Root(MonoItem<'tcx>),
++    /// Collect an item that was marked as visited, or as mentioned, when this step was added.
++    Item(Spanned<MonoItem<'tcx>>, CollectionMode),
++    /// Everything below an instance of this function is done, so its recursion depth is this again.
++    Leave(DefId, usize),
++}
++
++/// A depth-first walk over the mono item graph, or a part of one that another thread took over.
++struct Walk<'tcx> {
++    /// What is left to do, last one first.
++    steps: Vec<Step<'tcx>>,
++    /// How often each function is on the path from the root to the current item.
++    recursion_depths: DefIdMap<usize>,
++}
++
++impl<'tcx> Walk<'tcx> {
++    fn run(
++        mut self,
++        tcx: TyCtxt<'tcx>,
++        state: &SharedState<'tcx>,
++        recursion_limit: Limit,
++        share: &dyn Share<Walk<'tcx>>,
++    ) {
++        while let Some(step) = self.steps.pop() {
++            let (item, mode) = match step {
++                Step::Root(item) => {
++                    if !state.visited.lock().insert(item) {
++                        // We've been here already, no need to search again.
++                        continue;
++                    }
++                    (dummy_spanned(item), CollectionMode::UsedItems)
++                }
++                Step::Item(item, mode) => (item, mode),
++                Step::Leave(def_id, depth) => {
++                    self.recursion_depths.insert(def_id, depth);
++                    continue;
++                }
++            };
++            collect_item(tcx, item, state, &mut self, recursion_limit, mode);
++            if share.wanted()
++                && let Some(part) = self.split()
++            {
++                share.give(part);
++            }
++        }
++    }
++
++    /// Takes the steps that would run last, which have the most below them.
++    fn split(&mut self) -> Option<Walk<'tcx>> {
++        let is_leave = |step: &Step<'tcx>| matches!(step, Step::Leave(..));
++        let start = self.steps.iter().position(|step| !is_leave(step))?;
++        // All of these are at the same place in the graph, so they start with the same depths.
++        let siblings = self.steps[start..].iter().take_while(|step| !is_leave(step)).count();
++        let above = &self.steps[start + siblings..];
++        let taken = if above.iter().all(is_leave) { siblings / 2 } else { siblings };
++        if taken == 0 {
++            return None;
++        }
++
++        let mut recursion_depths = self.recursion_depths.clone();
++        for step in above.iter().rev() {
++            if let &Step::Leave(def_id, depth) = step {
++                recursion_depths.insert(def_id, depth);
++            }
++        }
++        Some(Walk { steps: self.steps.drain(start..start + taken).collect(), recursion_depths })
+     }
+-    let mut recursion_depths = DefIdMap::default();
+-    collect_items_rec(
+-        tcx,
+-        starting_item,
+-        state,
+-        &mut recursion_depths,
+-        recursion_limit,
+-        CollectionMode::UsedItems,
+-    );
+ }
+ 
+-/// Collect all monomorphized items reachable from `starting_point`, and emit a note diagnostic if a
+-/// post-monomorphization error is encountered during a collection step.
++/// Collect a monomorphized item, add what it uses and mentions to `walk`, and emit a note diagnostic
++/// if a post-monomorphization error is encountered.
+ ///
+ /// `mode` determined whether we are scanning for [used items][CollectionMode::UsedItems]
+ /// or [mentioned items][CollectionMode::MentionedItems].
+-#[instrument(skip(tcx, state, recursion_depths, recursion_limit), level = "debug")]
+-fn collect_items_rec<'tcx>(
++#[instrument(skip(tcx, state, walk, recursion_limit), level = "debug")]
++fn collect_item<'tcx>(
+     tcx: TyCtxt<'tcx>,
+     starting_item: Spanned<MonoItem<'tcx>>,
+     state: &SharedState<'tcx>,
+-    recursion_depths: &mut DefIdMap<usize>,
++    walk: &mut Walk<'tcx>,
+     recursion_limit: Limit,
+     mode: CollectionMode,
+ ) {
+@@ -467,7 +517,7 @@ fn collect_items_rec<'tcx>(
+                 tcx,
+                 instance,
+                 starting_item.span,
+-                recursion_depths,
++                &mut walk.recursion_depths,
+                 recursion_limit,
+             ));
+ 
+@@ -591,35 +641,19 @@ fn collect_items_rec<'tcx>(
+     }
+     if mode == CollectionMode::MentionedItems {
+         assert!(used_items.is_empty(), "'mentioned' collection should never encounter used items");
+-    } else {
+-        for used_item in used_items {
+-            collect_items_rec(
+-                tcx,
+-                used_item,
+-                state,
+-                recursion_depths,
+-                recursion_limit,
+-                CollectionMode::UsedItems,
+-            );
+-        }
+-    }
+-
+-    // Walk over mentioned items *after* used items, so that if an item is both mentioned and used then
+-    // the loop above has fully collected it, so this loop will skip it.
+-    for mentioned_item in mentioned_items {
+-        collect_items_rec(
+-            tcx,
+-            mentioned_item,
+-            state,
+-            recursion_depths,
+-            recursion_limit,
+-            CollectionMode::MentionedItems,
+-        );
+     }
+ 
++    // The last step added runs first: everything below the used items, then the mentioned items, so
++    // that if an item is both mentioned and used then it is already fully collected.
+     if let Some((def_id, depth)) = recursion_depth_reset {
+-        recursion_depths.insert(def_id, depth);
++        walk.steps.push(Step::Leave(def_id, depth));
+     }
++    let start = walk.steps.len();
++    let used = used_items.into_iter().map(|item| Step::Item(item, CollectionMode::UsedItems));
++    let mentioned =
++        mentioned_items.into_iter().map(|item| Step::Item(item, CollectionMode::MentionedItems));
++    walk.steps.extend(used.chain(mentioned));
++    walk.steps[start..].reverse();
+ }
+ 
+ // Check whether we can normalize every type in the instantiated MIR body.
+@@ -1931,8 +1965,9 @@ pub(crate) fn collect_crate_mono_items<'tcx>(
+     let recursion_limit = tcx.recursion_limit();
+ 
+     tcx.sess.time("monomorphization_collector_graph_walk", || {
+-        par_for_each_in(roots, |root| {
+-            collect_items_root(tcx, dummy_spanned(*root), &state, recursion_limit);
++        let steps = roots.into_iter().rev().map(Step::Root).collect();
++        par_walk(Walk { steps, recursion_depths: DefIdMap::default() }, |walk, share| {
++            walk.run(tcx, &state, recursion_limit, share)
+         });
+     });
+ 
 diff --git a/compiler/rustc_query_impl/src/incremental.rs b/compiler/rustc_query_impl/src/incremental.rs
 index 341c9f5e..5edf0c66 100644
 --- a/compiler/rustc_query_impl/src/incremental.rs
