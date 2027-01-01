@@ -7,20 +7,8 @@
     "run": "git fetch -q --depth=1 origin c291eb520fafac4481c0e5f385bf166f1599138f; git checkout -q --force FETCH_HEAD"
    },
    {
-    "what": "only the copal crates of new main 1",
-    "run": "git fetch -q --depth=1 origin c291eb520fafac4481c0e5f385bf166f1599138f; git checkout -q FETCH_HEAD -- packages/copal"
-   },
-   {
-    "what": "only contracts of new main 1",
-    "run": "git fetch -q --depth=1 origin c291eb520fafac4481c0e5f385bf166f1599138f; git checkout -q FETCH_HEAD -- packages/contracts"
-   },
-   {
     "what": "only a new dependency of engine, copal-library",
     "run": "sed -i 's#^copal-install = { path.*#&\\ncopal-library = { path = \"packages/copal/library\" }#' Cargo.toml; sed -i 's#^copal-install = { workspace = true }#&\\ncopal-library = { workspace = true }#' packages/engine/Cargo.toml"
-   },
-   {
-    "what": "only engine of new main 1, which does not compile alone",
-    "run": "git fetch -q --depth=1 origin c291eb520fafac4481c0e5f385bf166f1599138f; git checkout -q FETCH_HEAD -- packages/engine Cargo.toml Cargo.lock"
    }
   ]
  },
@@ -34,10 +22,6 @@
    {
     "what": "only rsfx of new main 2",
     "run": "git fetch -q --depth=1 origin 126bd6829ba5601ecf3effca22ccc553edf7d3e1; git checkout -q FETCH_HEAD -- packages/effect-rs"
-   },
-   {
-    "what": "only contracts of new main 2",
-    "run": "git fetch -q --depth=1 origin 126bd6829ba5601ecf3effca22ccc553edf7d3e1; git checkout -q FETCH_HEAD -- packages/contracts"
    }
   ]
  },

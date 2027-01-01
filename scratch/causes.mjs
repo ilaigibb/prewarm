@@ -8,7 +8,7 @@ const sh = (cmd, { cwd = at, env = {}, may } = {}) => { const r = spawnSync('bas
 const layer = (lower, upper) => {
 	sh(`mountpoint -q ${at} && sudo umount ${at} || true; sudo rm -rf ${root}/w; mkdir -p ${at} ${lower} ${upper} ${root}/w; sudo mount -t overlay overlay -o lowerdir=${lower},upperdir=${upper},workdir=${root}/w ${at}`, { cwd: '/' })
 }
-const env = { CARGO_INCREMENTAL: '1', RUSTC_WRAPPER: path.join(here, 'wrap.sh'), CAUSES: causes, SQLX_OFFLINE: 'true', RUSTUP_TOOLCHAIN: 'causes' }
+const env = { CARGO_INCREMENTAL: '1', RUSTC_WRAPPER: path.join(here, 'wrap.sh'), CAUSES: causes, SQLX_OFFLINE: 'true', ...(process.env.MODE === 'causes' ? { RUSTUP_TOOLCHAIN: 'causes' } : {}) }
 const build = () => {
 	fs.rmSync(causes, { recursive: true, force: true }); fs.mkdirSync(causes)
 	const start = performance.now(); let r, tries = 0
@@ -20,7 +20,17 @@ const install = "pnpm install --frozen-lockfile --filter . --filter '@amberite/c
 const modules = () => sh('git submodule update --quiet --init --depth=1 packages/effect-rs')
 const kinds = ['typeck_root', 'mir_borrowck', 'optimized_mir', 'compile_codegen_unit', 'effective_visibilities', 'coherent_trait']
 const count = (list) => [...list.reduce((m, x) => m.set(x, (m.get(x) ?? 0) + 1), new Map())].sort((a, b) => b[1] - a[1])
+const made = () => Object.fromEntries(fs.readFileSync(`${causes}/log`, 'utf8').trim().split('\n').map((l) => l.split(' ')).map(([c, s, id]) => [c, { s: Number(s), id }]))
+const ran = (crate) => {
+	const dir = `${causes}/${crate}.prof`, file = fs.readdirSync(dir).filter((f) => f.endsWith('.mm_profdata')).map((f) => [fs.statSync(path.join(dir, f)).mtimeMs, f]).sort((a, b) => b[0] - a[0])[0]?.[1]
+	if (!file) return 'no profile'
+	sh(`summarize summarize --json ${path.join(dir, file.replace('.mm_profdata', ''))}`, { cwd: dir, may: true })
+	const json = fs.readdirSync(dir).find((f) => f.endsWith('.json')); if (!json) return 'no summary'
+	const q = JSON.parse(fs.readFileSync(path.join(dir, json), 'utf8')).query_data, of = (n) => q.find((e) => e.label === n)?.invocation_count ?? 0
+	return `ran typeck ${of('typeck_root') || of('typeck')}, mir_borrowck ${of('mir_borrowck')}, optimized_mir ${of('optimized_mir')}, codegen units ${of('codegen_module')}`
+}
 const report = (crate) => {
+	if (process.env.MODE !== 'causes') return
 	const cause = new Map()
 	for (const line of fs.readFileSync(`${causes}/${crate}.red`, 'utf8').split('\n')) { const m = /^RED-CAUSE (.*) <- (.*)$/.exec(line); if (m && !cause.has(m[1])) cause.set(m[1], m[2]) }
 	const kind = (n) => n.split('(')[0]
@@ -38,7 +48,7 @@ sh(`sudo mkdir -p ${root} && sudo chown $USER ${root}`, { cwd: '/' })
 layer(`${root}/empty`, `${root}/base`)
 sh(`git init -q . && git remote add origin https://github.com/amberitedev/code && git fetch -q --depth=1 origin ${base} && git checkout -q ${base}`); modules(); sh(install)
 const first = build(); if (!first.ok) { console.log(first.said.slice(-6000)); process.exit(1) }
-console.log(`everything: ${first.s.toFixed(0)} s, ${first.tries} tries`)
+const before = made(); console.log(`everything: ${first.s.toFixed(0)} s, ${first.tries} tries`); for (const c of Object.keys(before)) console.log(`  ${c} ${before[c].s.toFixed(1)} s, ${ran(c)}`)
 for (const { what, run } of changes) {
 	layer(`${root}/base`, `${root}/layer`)
 	try {
@@ -46,7 +56,8 @@ for (const { what, run } of changes) {
 		if (sh('git diff --name-only HEAD -- pnpm-lock.yaml packages/effect-rs').stdout) sh(install)
 		const b = build()
 		console.log(`\n### ${what}: ${b.s.toFixed(1)} s, ${b.tries} tries${b.ok ? '' : ', DOES NOT COMPILE: ' + b.said.split('\n').filter((l) => /^error/.test(l)).slice(0, 4).join(' / ')}`)
-		for (const crate of [...new Set(fs.readFileSync(`${causes}/log`, 'utf8').trim().split('\n').map((l) => l.split(' ')[0]))]) report(crate)
+		const now = made(); for (const c of Object.keys(now)) { console.log(`  ${c} ${now[c].s.toFixed(1)} s, ${ran(c)}, Cargo's metadata ${now[c].id === before[c]?.id ? 'the same' : `${before[c]?.id} -> ${now[c].id}`}`); report(c) }
+		console.log(`  incremental folders of engine: ${fs.readdirSync(`${at}/target/debug/incremental`).filter((d) => d.startsWith('engine-')).join(' ')}`)
 	} catch (error) { console.log(`\n### ${what} failed: ${String(error).slice(0, 3000)}`) }
 	sh(`sudo umount ${at}; sudo rm -rf ${root}/layer`, { cwd: '/' })
 }
