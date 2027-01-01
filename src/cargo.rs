@@ -13,8 +13,8 @@ use std::{
 use crate::{
     checkout::{Checkout, path},
     config::Value,
-    seed,
-    util::Result,
+    gate, seed,
+    util::{Result, log},
     wrapper,
 };
 
@@ -138,6 +138,11 @@ pub fn cargo(
                 .env("RUSTC_WRAPPER", env::current_exe()?)
                 .env(wrapper::ARGS, serde_json::to_string(&checkout.config.rustc)?);
         }
+    }
+    if let Some(folder) = env::var_os(gate::FOLDER)
+        && let Err(error) = gate::read(Path::new(&folder))
+    {
+        log!("huge crates don't wait for each other: {error}");
     }
     let mut child = cargo.spawn().map_err(|error| format!("could not start cargo: {error}"))?;
     let cleaning = thread::spawn(move || seed::delete_dropped(&target));

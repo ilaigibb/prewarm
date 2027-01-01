@@ -16,6 +16,7 @@ use crate::{
     cargo::{TEMP, cargo},
     checkout::{Checkout, path},
     crates::{Crate, crates},
+    gate,
     programs::{beside_programs, current_key, inputs, key},
     timings,
     util::{Result, lock_file, log},
@@ -131,8 +132,9 @@ pub fn test(checkout: &Checkout, chosen: &[String]) -> Result<bool> {
     args.extend(targets.into_iter().flatten().cloned());
 
     // Tests see every variable, so a pass counts only with the same ones. These say where and how fast.
-    let same =
-        |name: &OsString| name != "CARGO_BUILD_JOBS" && !TEMP.iter().any(|temp| name == temp);
+    let same = |name: &OsString| {
+        TEMP.iter().chain(&["CARGO_BUILD_JOBS", gate::FOLDER]).all(|other| name != other)
+    };
     let env: BTreeMap<String, String> = env::vars_os()
         .filter(|(name, _)| same(name))
         .map(|(name, value)| (name.to_string_lossy().into(), value.to_string_lossy().into()))
