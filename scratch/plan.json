@@ -1,9 +1,1 @@
-{
-	"builds": {},
-	"rounds": 2,
-	"variants": {
-		"official": {},
-		"passes": { "flags": ["-Ztime-passes"] },
-		"one front thread": { "front": 1, "flags": ["-Ztime-passes"] }
-	}
-}
+{ "builds": { "base": "53173819700" }, "rounds": 1, "variants": { "official": {} } }

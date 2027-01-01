@@ -1,12 +1,12 @@
 name: Scratch, measure faster rustc
 on:
   push:
-    branches: [scratch/fast-measure]
+    branches: [scratch/fast-cpu]
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: scratch-fast-measure-${{ github.sha }}
+  group: scratch-fast-cpu-${{ github.sha }}
 defaults:
   run:
     shell: bash
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: ['lib', 'test', 'line,type']
+        what: ['cpu']
     env:
       EXP_WHAT: ${{ matrix.what }}
     steps:
@@ -49,7 +49,19 @@ jobs:
             /c/c/$name/bin/rustc -vV && ls -la /c/c/$name/bin/*.dll
           done
       - run: node experiment/scratch/measure.mjs base
-      - run: node experiment/scratch/measure.mjs
+      - name: Get the profiler, and put the symbols where the compiler says they are
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download samply-v0.13.1 -R mstange/samply -p samply-x86_64-pc-windows-msvc.zip -D C:/samply && (cd C:/samply && unzip -jo samply-x86_64-pc-windows-msvc.zip)
+          for dll in /c/c/*/bin/rustc_driver-*.dll; do
+            at=$(grep -aoE '[A-Z]:\\[ -~]*rustc_driver[ -~]*\.pdb' "$dll" | head -1 | tr -d '\0'); echo "$dll says $at"
+            pdb=$(ls "$(dirname "$dll")"/rustc_driver*.pdb | head -1); ls -la "$pdb"
+            case "$at" in ?:*) mkdir -p "$(dirname "$(cygpath -u "$at")")" && cp "$pdb" "$(cygpath -u "$at")";; esac
+          done
+      - run: node experiment/scratch/cpu.mjs
+        env:
+          EXP_BUILD: base
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !cancelled() }}
         with:
