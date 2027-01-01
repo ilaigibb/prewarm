@@ -1,5 +1,5 @@
 // Whole Cargo builds of real projects with each compiler of plan.json, in turns.
-// plan.json: { builds, rounds, variants: { name: { build?, env? } } }. Without `build` it is the official compiler.
+// plan.json: { rounds, variants: { name: { commit, env?, args? } } }. The workflow has linked the toolchain of each name.
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -10,19 +10,20 @@ const projects = {
 	'rust-analyzer': { from: ['https://github.com/rust-lang/rust-analyzer', '2026-06-01'], edit: 'crates/hir/src/lib.rs', rounds: 3, pick: ['-p', 'rust-analyzer'] },
 	// The workflow has put it in place, with its generated files.
 	amberite: { edit: 'packages/engine/src/lib.rs', rounds: 2, pick: ['-p', 'amberite-core'] },
+	engine: { rounds: 2, pick: ['-p', 'engine', '--no-default-features', '--lib'] },
 }
-const project = process.env.EXP_PROJECT, p = projects[project], dir = `C:/p/${project}`
+const project = process.env.EXP_PROJECT, p = projects[project], ours = project === 'amberite' || project === 'engine', dir = `C:/p/${ours ? 'amberite' : project}`
 fs.mkdirSync(out, { recursive: true })
 const must = (cmd, args, cwd) => { const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', maxBuffer: 1e9 }); if (r.status !== 0) { console.log(cmd, args.join(' '), r.stderr?.slice(-3000)); process.exit(1) } return r.stdout.trim() }
-must('rustc', ['+1.99.1', '--edition=2024', '-O', path.join(here, 'whole.rs'), '-o', tool])
+must('rustc', [`+${names[0]}`, '--edition=2024', '-O', path.join(here, 'whole.rs'), '-o', tool])
 if (p.from) must('git', ['clone', '-q', '--depth', '1', '--branch', p.from[1], p.from[0], dir])
 fs.rmSync(path.join(dir, 'rust-toolchain.toml'), { force: true }); fs.rmSync(path.join(dir, 'rust-toolchain'), { force: true })
-must('cargo', ['+1.99.1', 'fetch', '--locked'], dir)
+must('cargo', [`+${names[0]}`, 'fetch', '--locked'], dir)
 const results = [], line = path.join(out, 'line.json')
 const run = (name, what, round, args) => {
 	const v = plan.variants[name], target = `C:/t/${name.replaceAll(' ', '-')}`
 	fs.rmSync(line, { force: true })
-	const r = spawnSync(tool, [line, 'cargo', '+1.99.1', ...args, '--locked', '--offline', ...(p.pick ?? [])], { cwd: dir, encoding: 'utf8', maxBuffer: 1e9, env: { ...process.env, CARGO_TARGET_DIR: target, RUSTC: `C:/c/${v.build ?? 'official'}/bin/rustc.exe`, ...v.env } })
+	const r = spawnSync(tool, [line, 'cargo', `+${name}`, ...args, '--locked', '--offline', ...(p.pick ?? [])], { cwd: dir, encoding: 'utf8', maxBuffer: 1e9, env: { ...process.env, CARGO_TARGET_DIR: target, ...v.env } })
 	const m = JSON.parse(fs.readFileSync(line, 'utf8'))
 	if (!m.ok) console.log(r.stderr?.slice(-4000))
 	results.push({ project, name, what, round, ...m })
@@ -33,10 +34,10 @@ const notes = 'C:/rsfx'
 const clean = (name) => {
 	const target = `C:/t/${name.replaceAll(' ', '-')}`
 	fs.rmSync(target, { recursive: true, force: true })
-	if (project === 'amberite') fs.cpSync(notes, `${target}/rsfx`, { recursive: true, preserveTimestamps: true })
+	if (ours) fs.cpSync(notes, `${target}/rsfx`, { recursive: true, preserveTimestamps: true })
 }
-if (project === 'amberite') {
-	const prime = () => spawnSync('cargo', ['+1.99.1', 'check', '--locked', '--offline', ...p.pick], { cwd: dir, encoding: 'utf8', maxBuffer: 1e9, env: { ...process.env, CARGO_TARGET_DIR: 'C:/t/prime' } })
+if (ours) {
+	const prime = () => spawnSync('cargo', [`+${names[0]}`, 'check', '--locked', '--offline', ...p.pick], { cwd: dir, encoding: 'utf8', maxBuffer: 1e9, env: { ...process.env, CARGO_TARGET_DIR: 'C:/t/prime' } })
 	let r = prime(); for (let i = 0; i < 3 && r.status !== 0; i++) r = prime()
 	if (r.status !== 0) { console.log(r.stderr.slice(-4000)); process.exit(1) }
 	fs.cpSync('C:/t/prime/rsfx', notes, { recursive: true, preserveTimestamps: true }); fs.rmSync('C:/t/prime', { recursive: true, force: true })
@@ -52,6 +53,18 @@ for (let round = 1; round <= (p.rounds ?? plan.rounds); round++) {
 			fs.appendFileSync(path.join(dir, p.edit), `\n#[allow(dead_code)]\nfn probe_${round}_${k}() -> usize { ${round * 10 + k} }\n`)
 			for (const n of inTurns(round + k)) run(n, 'edit', round * 10 + k, ['build'])
 		}
+	}
+	if (want('engine')) {
+		const test = ['test', '--no-run'], lib = 'packages/engine/src/lib.rs', worlds = 'packages/engine/src/rpc/worlds.rs'
+		const change = (file, what, text) => { fs.appendFileSync(path.join(dir, file), text); for (const n of inTurns(round)) run(n, what, round, test) }
+		if (round === 1) for (const n of names) { clean(n); run(n, 'with dependencies', round, test) }
+		for (const n of inTurns(round)) {
+			must('cargo', [`+${n}`, 'clean', '-p', 'engine', '--locked', '--offline', '--target-dir', `C:/t/${n}`], dir)
+			run(n, 'whole crate', round, test)
+		}
+		for (let k = 0; k < 2; k++) change(worlds, 'new function', `\nfn probe_${round}_${k}() -> usize { ${round * 10 + k} }\n#[test]\nfn probe_test_${round}_${k}() { assert!(probe_${round}_${k}() > 0); }\n`)
+		change(worlds, 'new type', `\n#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]\npub struct Probe${round} { pub a: Option<String>, pub b: Vec<u32> }\n`)
+		change(lib, 'comment at the end', `\n// ${round}\n`)
 	}
 	if (p.release && want('release')) for (const n of inTurns(round)) { clean(n); run(n, 'release', round, ['build', '--release']) }
 }

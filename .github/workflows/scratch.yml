@@ -1,12 +1,12 @@
 name: Scratch, whole builds
 on:
   push:
-    branches: [scratch/fast-whole]
+    branches: [scratch/fast-next]
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: scratch-fast-whole-${{ github.sha }}
+  group: scratch-fast-next-${{ github.sha }}
 defaults:
   run:
     shell: bash
@@ -16,15 +16,10 @@ jobs:
     timeout-minutes: 240
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 5
       matrix:
         include:
-          - { project: ripgrep, what: 'check,build' }
-          - { project: ripgrep, what: 'release' }
-          - { project: rust-analyzer, what: 'check' }
-          - { project: rust-analyzer, what: 'build' }
-          - { project: amberite, what: 'check' }
-          - { project: amberite, what: 'build' }
+          - { project: engine, what: 'engine' }
     env:
       EXP_PROJECT: ${{ matrix.project }}
       EXP_WHAT: ${{ matrix.what }}
@@ -34,12 +29,11 @@ jobs:
           persist-credentials: false
       - run: Set-MpPreference -DisableRealtimeMonitoring $true
         shell: pwsh
-      - run: rustup toolchain install 1.99.1 --profile minimal
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
           node-version: 24
       - name: Put Amberite in place, with its generated files
-        if: matrix.project == 'amberite'
+        if: matrix.project == 'amberite' || matrix.project == 'engine'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -48,19 +42,17 @@ jobs:
           corepack enable && pnpm install --frozen-lockfile --filter . --filter '@amberite/contracts...' --filter '@rsfx/codegen...'
           gh run download 53176354147 -R "$GITHUB_REPOSITORY" -n engine-base -D C:/prepared
           zstd -dc C:/prepared/generated.tar.zst | tar xf -
-      - name: Put our compilers into copies of the official one
+      - name: Fetch the toolchains
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p /c/c
-          official=$(cygpath -u "$(rustc +1.99.1 --print sysroot)")
-          cp -r "$official" /c/c/official
-          node -p "Object.entries(require('./scratch/plan.json').builds).map((b) => b.join(' ')).join('\n')" | tr -d '\r' | while read -r name id; do
-            [ -n "$id" ] || continue
-            mkdir -p /c/c/$name /c/dl/$name && cp -r "$official/." /c/c/$name/ && rm /c/c/$name/bin/rustc.exe /c/c/$name/bin/rustc_driver-*.dll
-            gh run download "$id" -R "$GITHUB_REPOSITORY" -n rustc-$name -D C:/dl/$name < /dev/null
-            zstd -dc /c/dl/$name/rustc.tar.zst | tar xf - -C /c/c/$name/bin
-            /c/c/$name/bin/rustc -vV && ls -la /c/c/$name/bin/*.dll
+          node -p "Object.entries(require('./scratch/plan.json').variants).map(([n, v]) => n + ' ' + v.commit).join('\n')" | tr -d '\r' | while read -r name commit; do
+            id=$(gh api "repos/ilaigibb/rust/actions/artifacts?name=toolchain-$commit" --jq '[.artifacts[] | select(.expired | not)][0].workflow_run.id' < /dev/null)
+            mkdir -p /c/c/$name
+            gh run download "$id" -R ilaigibb/rust -n "toolchain-$commit" -D C:/dl/$name < /dev/null
+            zstd -dc /c/dl/$name/toolchain.tar.zst | tar xf - -C /c/c/$name
+            rustup toolchain link $name C:/c/$name
+            rustc +$name -vV && cargo +$name -V
           done
       - run: node scratch/whole.mjs
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

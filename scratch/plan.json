@@ -1,15 +1,7 @@
 {
- "builds": {
-  "mi-lto": "53201739440"
- },
  "rounds": 1,
  "variants": {
-  "official": {},
-  "final": {
-   "build": "mi-lto",
-   "env": {
-    "RUSTC_FRONT_JOBS": "4"
-   }
-  }
+  "upstream": { "commit": "1ed841bfe850a21e08e4daeba6f4d1da9d17f9cc" },
+  "shared": { "commit": "121ecb7eb4dbe8e83e04c79a6719d7e24fd4a6b6" }
  }
 }
