@@ -16,8 +16,9 @@ jobs:
     timeout-minutes: 200
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
-        what: ['line', 'lib', 'test', 'lib']
+        what: ['line', 'type', 'lib', 'test']
     env:
       EXP_WHAT: ${{ matrix.what }}
       EXP_PLAN: ${{ matrix.plan || 'plan.json' }}

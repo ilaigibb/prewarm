@@ -1,7 +1,8 @@
 {
  "prepared": "53176354147",
  "builds": {
-  "mi": "53190824775"
+  "par": "53193471382",
+  "mi-lto": "53193471382"
  },
  "rounds": 3,
  "variants": {
@@ -10,8 +11,8 @@
     "-Ztime-passes"
    ]
   },
-  "mi": {
-   "rustc": "C:/c/mi/bin/rustc.exe",
+  "par": {
+   "rustc": "C:/c/par/bin/rustc.exe",
    "flags": [
     "-Ztime-passes"
    ],
@@ -23,8 +24,21 @@
     "RUSTC_PAR_CGU": "1"
    }
   },
-  "purge 0": {
-   "rustc": "C:/c/mi/bin/rustc.exe",
+  "mi": {
+   "rustc": "C:/c/mi-lto/bin/rustc.exe",
+   "flags": [
+    "-Ztime-passes"
+   ],
+   "env": {
+    "RUSTC_MEM_MAP": "1",
+    "RUSTC_MEM_MIR": "1",
+    "RUSTC_MEM_ORDER": "1",
+    "RUSTC_MEM_CHECK": "1",
+    "RUSTC_PAR_CGU": "1"
+   }
+  },
+  "mi purge 0": {
+   "rustc": "C:/c/mi-lto/bin/rustc.exe",
    "flags": [
     "-Ztime-passes"
    ],
@@ -35,36 +49,6 @@
     "RUSTC_MEM_CHECK": "1",
     "RUSTC_PAR_CGU": "1",
     "MIMALLOC_PURGE_DELAY": "0"
-   }
-  },
-  "purge 50": {
-   "rustc": "C:/c/mi/bin/rustc.exe",
-   "flags": [
-    "-Ztime-passes"
-   ],
-   "env": {
-    "RUSTC_MEM_MAP": "1",
-    "RUSTC_MEM_MIR": "1",
-    "RUSTC_MEM_ORDER": "1",
-    "RUSTC_MEM_CHECK": "1",
-    "RUSTC_PAR_CGU": "1",
-    "MIMALLOC_PURGE_DELAY": "50"
-   }
-  },
-  "purge 0 small": {
-   "rustc": "C:/c/mi/bin/rustc.exe",
-   "flags": [
-    "-Ztime-passes"
-   ],
-   "env": {
-    "RUSTC_MEM_MAP": "1",
-    "RUSTC_MEM_MIR": "1",
-    "RUSTC_MEM_ORDER": "1",
-    "RUSTC_MEM_CHECK": "1",
-    "RUSTC_PAR_CGU": "1",
-    "MIMALLOC_PURGE_DELAY": "0",
-    "MIMALLOC_ARENA_EAGER_COMMIT": "0",
-    "MIMALLOC_PAGE_FULL_RETAIN": "0"
    }
   }
  }
