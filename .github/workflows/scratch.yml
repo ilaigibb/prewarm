@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [lib, line, type]
+        what: [lib, line, test]
     env:
       EXP_WHAT: ${{ matrix.what }}
     steps:
@@ -63,9 +63,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download samply-v0.13.1 -R mstange/samply -p samply-x86_64-pc-windows-msvc.zip -D C:/samply && /c/Windows/System32/tar.exe xf C:/samply/samply-x86_64-pc-windows-msvc.zip -C C:/samply
+      - run: cargo fetch --locked
       - run: node experiment/scratch/cpu.mjs
         env:
-          EXP_BUILD: base
+          EXP_BUILD: syms
+          RUSTC_MEM_MAP: 1
+          RUSTC_MEM_MIR: 1
+          RUSTC_MEM_ORDER: 1
+          RUSTC_MEM_CHECK: 1
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !cancelled() }}
         with:
