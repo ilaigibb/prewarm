@@ -17,6 +17,10 @@ On a file system that shares blocks between copies (ReFS Dev Drive, Btrfs, XFS),
 4. It gives each file that is the same in both worktrees the same time, and points recorded paths at the new worktree. Cargo then finds those crates compiled.
 5. It runs `rustc` through itself, so that incremental data works in any folder.
 
+When a rebase or merge moves the lockfile or a submodule, it looks again. It replaces the output when another worktree leaves at least five fewer crates to compile, and compiles none that are ready here.
+
+It copies nothing into a worktree where Cargo also built in another folder, such as `target/release`. A copy changes the times of files, and Cargo would then miss changes in that folder.
+
 ## Commands
 
 `prewarm help` lists them. `prewarm cargo <args...>` works in any repository. `build`, `test` and `check` also share crates with your programs, which needs settings.
