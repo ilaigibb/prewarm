@@ -1,0 +1,640 @@
+diff --git a/compiler/rustc_codegen_ssa/src/base.rs b/compiler/rustc_codegen_ssa/src/base.rs
+index 0468e3d..3482c4e 100644
+--- a/compiler/rustc_codegen_ssa/src/base.rs
++++ b/compiler/rustc_codegen_ssa/src/base.rs
+@@ -51,7 +51,7 @@
+ use crate::traits::*;
+ use crate::{
+     CachedModuleCodegen, CodegenLintLevelSpecs, CrateInfo, EiiLinkageImplInfo, EiiLinkageInfo,
+-    ModuleCodegen, diagnostics, meth, mir,
++    ModuleCodegen, diagnostics, give_back, meth, mir,
+ };
+ 
+ pub(crate) fn bin_op_to_icmp_predicate(op: BinOp, signed: bool) -> IntPredicate {
+@@ -779,7 +779,14 @@ pub fn codegen_crate<
+         sorted_cgus.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
+ 
+         let (first_half, second_half) = sorted_cgus.split_at(sorted_cgus.len() / 2);
+-        first_half.iter().interleave(second_half.iter().rev()).copied().collect()
++        if give_back::is_on("RUSTC_MEM_ORDER") {
++            // Up to the largest, when most of the MIR is gone. The smallest quarter comes last,
++            // to keep all LLVM threads busy until the end.
++            let (main, tail) = sorted_cgus.split_at(sorted_cgus.len() * 3 / 4);
++            main.iter().rev().chain(tail).copied().collect()
++        } else {
++            first_half.iter().interleave(second_half.iter().rev()).copied().collect()
++        }
+     };
+ 
+     // Calculate the CGU reuse
+@@ -794,6 +801,20 @@ pub fn codegen_crate<
+         }
+     });
+ 
++    if give_back::is_on("RUSTC_MEM_CHECK") {
++        tcx.sess.time("free_checking_results", || give_back::free_checking_results(tcx));
++    }
++    let mut mir_in_use = if give_back::is_on("RUSTC_MEM_MIR") {
++        tcx.sess.time("free_unused_mir", || {
++            let to_compile = iter::zip(&codegen_units, &cgu_reuse)
++                .filter(|&(_, &reuse)| reuse == CguReuse::No)
++                .map(|(&cgu, _)| cgu);
++            give_back::MirInUse::new(tcx, to_compile)
++        })
++    } else {
++        None
++    };
++
+     let mut total_codegen_time = Duration::new(0, 0);
+     let start_rss = tcx.sess.opts.unstable_opts.time_passes.then(|| get_resident_set_size());
+ 
+@@ -832,6 +853,13 @@ pub fn codegen_crate<
+     } else {
+         FxHashMap::default()
+     };
++    if let Some(mir) = &mut mir_in_use {
++        for (i, cgu) in codegen_units.iter().enumerate() {
++            if pre_compiled_cgus.contains_key(&i) {
++                mir.cgu_done(cgu);
++            }
++        }
++    }
+ 
+     for (i, cgu) in codegen_units.iter().enumerate() {
+         ongoing_codegen.wait_for_signal_to_codegen_item();
+@@ -847,6 +875,9 @@ pub fn codegen_crate<
+                     let start_time = Instant::now();
+                     let module = backend.compile_codegen_unit(tcx, cgu.name());
+                     total_codegen_time += start_time.elapsed();
++                    if let Some(mir) = &mut mir_in_use {
++                        mir.cgu_done(cgu);
++                    }
+                     module
+                 };
+                 // This will unwind if there are errors, which triggers our `AbortCodegenOnDrop`
+diff --git a/compiler/rustc_codegen_ssa/src/give_back.rs b/compiler/rustc_codegen_ssa/src/give_back.rs
+new file mode 100644
+index 0000000..20d0d60
+--- /dev/null
++++ b/compiler/rustc_codegen_ssa/src/give_back.rs
+@@ -0,0 +1,135 @@
++//! Gives memory back while codegen runs: results that only the checking half asks for, and the
++//! MIR of a function once the last codegen unit that needs it has been compiled.
++
++use std::{env, ptr};
++
++use rustc_data_structures::fx::FxIndexMap;
++use rustc_index::IndexVec;
++use rustc_middle::mir::{BasicBlocks, Body, MirPhase};
++use rustc_middle::mono::{CodegenUnit, MonoItem};
++use rustc_middle::query::{QueryCache, erase};
++use rustc_middle::ty::{InstanceKind, TyCtxt};
++use rustc_session::config::{OptLevel, OutputType};
++
++pub(crate) fn is_on(name: &str) -> bool {
++    env::var_os(name).is_some_and(|value| value == "1")
++}
++
++/// Empties caches that codegen never reads. The trait caches may be asked again, and are then
++/// simply filled again.
++pub(crate) fn free_checking_results(tcx: TyCtxt<'_>) {
++    tcx.selection_cache.clear();
++    tcx.evaluation_cache.clear();
++
++    // A query must not run twice with the same key, so only the ones nothing asks for after
++    // analysis are listed here.
++    let queries = &tcx.query_system.query_vtables;
++    queries.implied_outlives_bounds.cache.clear();
++    queries.dropck_outlives.cache.clear();
++    queries.type_op_ascribe_user_type.cache.clear();
++    queries.type_op_prove_predicate.cache.clear();
++    queries.type_op_normalize_ty.cache.clear();
++    queries.type_op_normalize_clause.cache.clear();
++    queries.type_op_normalize_poly_fn_sig.cache.clear();
++    queries.type_op_normalize_fn_sig.cache.clear();
++    queries.method_autoderef_steps.cache.clear();
++    queries.region_scope_tree.cache.for_each(&mut |_, tree, _| {
++        let tree = erase::restore_val::<&rustc_middle::middle::region::ScopeTree>(*tree);
++        // SAFETY: analysis is done, so nothing holds a reference into a scope tree anymore.
++        unsafe { empty(ptr::from_ref(tree).cast_mut()) };
++    });
++}
++
++/// # Safety
++/// Nothing else may use `value` during the call, or hold a reference into it.
++unsafe fn empty<T: Default>(value: *mut T) {
++    drop(unsafe { ptr::replace(value, T::default()) });
++}
++
++/// The function bodies codegen still has to read.
++pub(crate) struct MirInUse<'tcx> {
++    bodies: FxIndexMap<InstanceKind<'tcx>, (*mut Body<'tcx>, usize)>,
++}
++
++impl<'tcx> MirInUse<'tcx> {
++    /// Saves the MIR for the next session, then frees every body `cgus` do not need.
++    /// Returns `None` if something else reads MIR during or after codegen.
++    pub(crate) fn new(
++        tcx: TyCtxt<'tcx>,
++        cgus: impl Iterator<Item = &'tcx CodegenUnit<'tcx>>,
++    ) -> Option<Self> {
++        let opts = &tcx.sess.opts;
++        if opts.optimize != OptLevel::No
++            || tcx.sess.instrument_coverage()
++            || opts.output_types.contains_key(&OutputType::Mir)
++            || tcx.features().ergonomic_clones()
++        {
++            return None;
++        }
++        rustc_incremental::save_mir(tcx);
++
++        let mut bodies = FxIndexMap::default();
++        let queries = &tcx.query_system.query_vtables;
++        let mut add = |kind, body: erase::Erased<&'tcx Body<'tcx>>| {
++            let body = ptr::from_ref(erase::restore_val::<&'tcx Body<'tcx>>(body)).cast_mut();
++            bodies.insert(kind, (body, 0));
++        };
++        queries
++            .optimized_mir
++            .cache
++            .for_each(&mut |&def, &body, _| add(InstanceKind::Item(def), body));
++        queries
++            .mir_shims
++            .cache
++            .for_each(&mut |&shim, &body, _| add(InstanceKind::Shim(shim), body));
++
++        for kind in cgus.flat_map(functions) {
++            if let Some((_, uses)) = bodies.get_mut(&kind) {
++                *uses += 1;
++            }
++        }
++        for &(body, uses) in bodies.values() {
++            if uses == 0 {
++                // SAFETY: see `cgu_done`.
++                unsafe { free(body) };
++            }
++        }
++        Some(MirInUse { bodies })
++    }
++
++    pub(crate) fn cgu_done(&mut self, cgu: &CodegenUnit<'tcx>) {
++        for kind in functions(cgu) {
++            let Some((body, uses)) = self.bodies.get_mut(&kind) else { continue };
++            *uses -= 1;
++            if *uses == 0 {
++                // SAFETY: the main thread calls this between two codegen units. References to
++                // MIR live only as long as the function they belong to is being compiled.
++                unsafe { free(*body) };
++            }
++        }
++    }
++}
++
++fn functions<'tcx>(cgu: &CodegenUnit<'tcx>) -> impl Iterator<Item = InstanceKind<'tcx>> {
++    cgu.items().keys().filter_map(|item| match item {
++        MonoItem::Fn(instance) => Some(instance.def),
++        _ => None,
++    })
++}
++
++/// Empties `body`. Only the layout of a coroutine stays, which debuginfo and the types of other
++/// functions read. The phase goes back, so that `instance_mir` refuses an emptied body.
++///
++/// # Safety
++/// Nothing else may use `body` during the call, or hold a reference into it.
++unsafe fn free(body: *mut Body<'_>) {
++    let body = unsafe { &mut *body };
++    body.phase = MirPhase::Built;
++    body.basic_blocks = BasicBlocks::new(IndexVec::new());
++    body.source_scopes = IndexVec::new();
++    body.local_decls = IndexVec::new();
++    body.user_type_annotations = IndexVec::new();
++    body.var_debug_info = Vec::new();
++    body.required_consts = None;
++    body.mentioned_items = None;
++}
+diff --git a/compiler/rustc_codegen_ssa/src/lib.rs b/compiler/rustc_codegen_ssa/src/lib.rs
+index d62c5c7..e654c3a 100644
+--- a/compiler/rustc_codegen_ssa/src/lib.rs
++++ b/compiler/rustc_codegen_ssa/src/lib.rs
+@@ -49,6 +49,7 @@
+ pub mod common;
+ pub mod debuginfo;
+ pub mod diagnostics;
++mod give_back;
+ pub mod meth;
+ pub mod mir;
+ pub mod mono_item;
+diff --git a/compiler/rustc_incremental/src/persist/file_format.rs b/compiler/rustc_incremental/src/persist/file_format.rs
+index 853a5c9..491f3c5 100644
+--- a/compiler/rustc_incremental/src/persist/file_format.rs
++++ b/compiler/rustc_incremental/src/persist/file_format.rs
+@@ -43,6 +43,23 @@ pub(crate) fn save_in<F>(sess: &Session, path_buf: PathBuf, name: &str, encode:
+ where
+     F: FnOnce(FileEncoder<'static>) -> FileEncodeResult,
+ {
++    let encoder = create(sess, &path_buf, name);
++
++    match encode(encoder) {
++        Ok(position) => {
++            sess.prof.artifact_size(
++                &name.replace(' ', "_"),
++                path_buf.file_name().unwrap().to_string_lossy(),
++                position as u64,
++            );
++            debug!("save: data written to disk successfully");
++        }
++        Err((path, err)) => sess.dcx().emit_fatal(diagnostics::WriteNew { name, path, err }),
++    }
++}
++
++/// Starts a new file with our header.
++pub(crate) fn create(sess: &Session, path_buf: &Path, name: &str) -> FileEncoder<'static> {
+     debug!("save: storing data in {}", path_buf.display());
+ 
+     // Delete the old file, if any.
+@@ -52,32 +69,25 @@ pub(crate) fn save_in<F>(sess: &Session, path_buf: PathBuf, name: &str, encode:
+     //
+     // We have to ensure we have dropped the memory maps to this file
+     // before performing this removal.
+-    match fs::remove_file(&path_buf) {
++    match fs::remove_file(path_buf) {
+         Ok(()) => {
+             debug!("save: remove old file");
+         }
+         Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+-        Err(err) => sess.dcx().emit_fatal(diagnostics::DeleteOld { name, path: path_buf, err }),
++        Err(err) => {
++            sess.dcx().emit_fatal(diagnostics::DeleteOld { name, path: path_buf.into(), err })
++        }
+     }
+ 
+-    let mut encoder = match FileEncoder::new(&path_buf) {
++    let mut encoder = match FileEncoder::new(path_buf) {
+         Ok(encoder) => encoder,
+-        Err(err) => sess.dcx().emit_fatal(diagnostics::CreateNew { name, path: path_buf, err }),
++        Err(err) => {
++            sess.dcx().emit_fatal(diagnostics::CreateNew { name, path: path_buf.into(), err })
++        }
+     };
+ 
+     write_file_header(&mut encoder, sess);
+-
+-    match encode(encoder) {
+-        Ok(position) => {
+-            sess.prof.artifact_size(
+-                &name.replace(' ', "_"),
+-                path_buf.file_name().unwrap().to_string_lossy(),
+-                position as u64,
+-            );
+-            debug!("save: data written to disk successfully");
+-        }
+-        Err((path, err)) => sess.dcx().emit_fatal(diagnostics::WriteNew { name, path, err }),
+-    }
++    encoder
+ }
+ 
+ pub(crate) struct OpenFile {
+diff --git a/compiler/rustc_incremental/src/persist/fs.rs b/compiler/rustc_incremental/src/persist/fs.rs
+index de543ef..6bd418a 100644
+--- a/compiler/rustc_incremental/src/persist/fs.rs
++++ b/compiler/rustc_incremental/src/persist/fs.rs
+@@ -130,6 +130,7 @@
+ const STAGING_DEP_GRAPH_FILENAME: &str = "dep-graph.part.bin";
+ const WORK_PRODUCTS_FILENAME: &str = "work-products.bin";
+ const QUERY_CACHE_FILENAME: &str = "query-cache.bin";
++const STAGING_QUERY_CACHE_FILENAME: &str = "query-cache.part.bin";
+ 
+ // We encode integers using the following base, so they are shorter than decimal
+ // or hexadecimal numbers (we want short file and directory names). Since these
+@@ -159,6 +160,11 @@ pub(crate) fn query_cache_path(incr_comp_session: &IncrCompSession) -> PathBuf {
+     in_incr_comp_dir_sess(incr_comp_session, QUERY_CACHE_FILENAME)
+ }
+ 
++/// The query cache while it is written in two steps, as the old one is still being read.
++pub(crate) fn staging_query_cache_path(incr_comp_session: &IncrCompSession) -> PathBuf {
++    in_incr_comp_dir_sess(incr_comp_session, STAGING_QUERY_CACHE_FILENAME)
++}
++
+ /// Locks a given session directory.
+ fn lock_file_path(session_dir: &Path) -> PathBuf {
+     let crate_dir = session_dir.parent().unwrap();
+diff --git a/compiler/rustc_incremental/src/persist/mod.rs b/compiler/rustc_incremental/src/persist/mod.rs
+index 7d486cc..3d67a07 100644
+--- a/compiler/rustc_incremental/src/persist/mod.rs
++++ b/compiler/rustc_incremental/src/persist/mod.rs
+@@ -13,5 +13,5 @@
+ pub use fs::{finalize_session_directory, in_incr_comp_dir_sess};
+ pub use load::{load_query_result_cache, setup_dep_graph};
+ pub(crate) use save::save_dep_graph;
+-pub use save::save_work_product_index;
++pub use save::{save_mir, save_work_product_index};
+ pub use work_product::copy_cgu_workproduct_to_incr_comp_cache_dir;
+diff --git a/compiler/rustc_incremental/src/persist/save.rs b/compiler/rustc_incremental/src/persist/save.rs
+index 12f674f..4bdfb10 100644
+--- a/compiler/rustc_incremental/src/persist/save.rs
++++ b/compiler/rustc_incremental/src/persist/save.rs
+@@ -31,6 +31,7 @@ pub(crate) fn save_dep_graph(tcx: TyCtxt<'_>) {
+         }
+         // This is going to be deleted in finalize_session_directory, so let's not create it.
+         if sess.dcx().has_errors_or_delayed_bugs().is_some() {
++            drop(tcx.query_system.started_cache.lock().take());
+             return;
+         }
+ 
+@@ -78,17 +79,45 @@ pub(crate) fn save_dep_graph(tcx: TyCtxt<'_>) {
+                     // Drop the memory map so that we can remove the file and write to it.
+                     on_disk_cache.close_serialized_data_mmap();
+ 
+-                    file_format::save_in(sess, query_cache_path, "query cache", |encoder| {
++                    let started = tcx.query_system.started_cache.lock().take();
++                    let serialize = |encoder| {
+                         tcx.sess.time("incr_comp_serialize_result_cache", || {
+                             on_disk_cache::OnDiskCache::serialize(tcx, encoder)
+                         })
+-                    });
++                    };
++                    if let Some(started) = started {
++                        let name = "query cache";
++                        let written = serialize(Err(started)).and_then(|_| {
++                            fs::rename(
++                                staging_query_cache_path(incr_comp_session),
++                                &query_cache_path,
++                            )
++                            .map_err(|err| (query_cache_path, err))
++                        });
++                        if let Err((path, err)) = written {
++                            sess.dcx().emit_fatal(diagnostics::WriteNew { name, path, err });
++                        }
++                    } else {
++                        file_format::save_in(sess, query_cache_path, "query cache", |encoder| {
++                            serialize(Ok(encoder))
++                        });
++                    }
+                 });
+             },
+         );
+     })
+ }
+ 
++/// Writes the MIR to the next session's query cache before codegen, which frees it.
++/// [`save_dep_graph`] writes the rest.
++pub fn save_mir(tcx: TyCtxt<'_>) {
++    let Some(incr_comp_session) = tcx.incr_comp_session else { return };
++    let path = staging_query_cache_path(incr_comp_session);
++    let encoder = file_format::create(tcx.sess, &path, "query cache");
++    let started = on_disk_cache::OnDiskCache::serialize_mir(tcx, encoder);
++    *tcx.query_system.started_cache.lock() = Some(started);
++}
++
+ /// Saves the work product index.
+ pub fn save_work_product_index(
+     sess: &Session,
+diff --git a/compiler/rustc_middle/src/hooks/mod.rs b/compiler/rustc_middle/src/hooks/mod.rs
+index c70ceef..05a69fb 100644
+--- a/compiler/rustc_middle/src/hooks/mod.rs
++++ b/compiler/rustc_middle/src/hooks/mod.rs
+@@ -113,6 +113,9 @@ fn clone(&self) -> Self { *self }
+ 
+     /// Serializes all eligible query return values into the on-disk cache.
+     hook encode_query_values(encoder: &mut CacheEncoder<'_, 'tcx>) -> ();
++
++    /// Serializes the `optimized_mir` results only.
++    hook encode_optimized_mir(encoder: &mut CacheEncoder<'_, 'tcx>) -> ();
+ }
+ 
+ #[cold]
+diff --git a/compiler/rustc_middle/src/query/caches.rs b/compiler/rustc_middle/src/query/caches.rs
+index 665d4f4..05048d6 100644
+--- a/compiler/rustc_middle/src/query/caches.rs
++++ b/compiler/rustc_middle/src/query/caches.rs
+@@ -50,6 +50,15 @@ fn default() -> Self {
+     }
+ }
+ 
++impl<K, V> DefaultCache<K, V> {
++    /// Frees all results. Only for queries that are never asked again.
++    pub fn clear(&self) {
++        for mut shard in self.cache.lock_shards() {
++            *shard = Default::default();
++        }
++    }
++}
++
+ impl<K, V> QueryCache for DefaultCache<K, V>
+ where
+     K: QueryKey,
+diff --git a/compiler/rustc_middle/src/query/on_disk_cache.rs b/compiler/rustc_middle/src/query/on_disk_cache.rs
+index 1dd510d..cc1b0a0 100644
+--- a/compiler/rustc_middle/src/query/on_disk_cache.rs
++++ b/compiler/rustc_middle/src/query/on_disk_cache.rs
+@@ -4,12 +4,13 @@
+ 
+ use rustc_data_structures::fx::{FxHashMap, FxIndexSet};
+ use rustc_data_structures::memmap::Mmap;
+-use rustc_data_structures::sync::{HashMapExt, Lock, RwLock};
++use rustc_data_structures::sync::{DynSend, HashMapExt, Lock, RwLock};
+ use rustc_data_structures::unhash::UnhashMap;
+ use rustc_data_structures::unord::{UnordMap, UnordSet};
+ use rustc_hir::def_id::{CrateNum, DefId, DefIndex, LOCAL_CRATE, LocalDefId, StableCrateId};
+ use rustc_hir::definitions::DefPathHash;
+ use rustc_index::IndexVec;
++use rustc_index::bit_set::GrowableBitSet;
+ use rustc_macros::{Decodable, Encodable};
+ use rustc_serialize::opaque::{FileEncodeResult, FileEncoder, IntEncodedWithFixedSize, MemDecoder};
+ use rustc_serialize::{Decodable, Decoder, Encodable, Encoder};
+@@ -199,12 +200,35 @@ pub fn close_serialized_data_mmap(&self) {
+         *self.serialized_data.write() = None;
+     }
+ 
++    /// Writes the `optimized_mir` results known so far, so that codegen may free them.
++    /// [`Self::serialize`] continues the same file.
++    pub fn serialize_mir<'tcx>(
++        tcx: TyCtxt<'tcx>,
++        encoder: FileEncoder<'static>,
++    ) -> StartedCache<'tcx> {
++        tcx.dep_graph.with_ignore(|| {
++            let mut encoder = CacheEncoder::new(tcx, encoder);
++            tcx.encode_optimized_mir(&mut encoder);
++            StartedCache(encoder)
++        })
++    }
++
+     /// Serialize the current-session data that will be loaded by [`OnDiskCache`]
+     /// in a subsequent incremental compilation session.
+-    pub fn serialize(tcx: TyCtxt<'_>, encoder: FileEncoder<'static>) -> FileEncodeResult {
++    pub fn serialize<'tcx>(
++        tcx: TyCtxt<'tcx>,
++        encoder: Result<FileEncoder<'static>, StartedCache<'tcx>>,
++    ) -> FileEncodeResult {
+         // Serializing the `DepGraph` should not modify it.
+         tcx.dep_graph.with_ignore(|| {
+-            // Allocate `SourceFileIndex`es.
++            let mut encoder = match encoder {
++                Ok(encoder) => CacheEncoder::new(tcx, encoder),
++                Err(StartedCache(encoder)) => encoder,
++            };
++            let hygiene_encode_context = encoder.hygiene_context;
++
++            // Allocate `SourceFileIndex`es. Files are only ever added, so the indexes of a
++            // started cache stay the same.
+             let (file_to_file_index, file_index_to_stable_id) = {
+                 let files = tcx.sess.source_map().files();
+                 let mut file_to_file_index =
+@@ -222,22 +246,7 @@ pub fn serialize(tcx: TyCtxt<'_>, encoder: FileEncoder<'static>) -> FileEncodeRe
+ 
+                 (file_to_file_index, file_index_to_stable_id)
+             };
+-
+-            let hygiene_encode_context = HygieneEncodeContext::default();
+-
+-            let mut encoder = CacheEncoder {
+-                tcx,
+-                encoder,
+-                type_shorthands: Default::default(),
+-                predicate_shorthands: Default::default(),
+-                interpret_allocs: Default::default(),
+-                caching_source_map_view: CachingSourceMapView::new(tcx.sess.source_map()),
+-                file_to_file_index,
+-                hygiene_context: &hygiene_encode_context,
+-                symbol_index_table: Default::default(),
+-                query_values_index: Default::default(),
+-                side_effects_index: Default::default(),
+-            };
++            encoder.file_to_file_index = file_to_file_index;
+ 
+             // Encode query return values.
+             tcx.sess.time("encode_query_values", || {
+@@ -795,8 +804,16 @@ pub struct CacheEncoder<'a, 'tcx> {
+ 
+     query_values_index: Vec<(SerializedDepNodeIndex, AbsoluteBytePos)>,
+     side_effects_index: Vec<(SerializedDepNodeIndex, AbsoluteBytePos)>,
++    /// Results that are already in the file.
++    written: GrowableBitSet<DepNodeIndex>,
+ }
+ 
++/// A cache file that has the MIR, and waits for everything else until codegen is done.
++pub struct StartedCache<'tcx>(CacheEncoder<'tcx, 'tcx>);
++
++// SAFETY: the raw pointers in `file_to_file_index` are only compared, never followed.
++unsafe impl DynSend for StartedCache<'_> {}
++
+ impl<'a, 'tcx> fmt::Debug for CacheEncoder<'a, 'tcx> {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         // Add more details here if/when necessary.
+@@ -804,6 +821,34 @@ fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+     }
+ }
+ 
++impl<'tcx> CacheEncoder<'tcx, 'tcx> {
++    fn new(tcx: TyCtxt<'tcx>, encoder: FileEncoder<'static>) -> Self {
++        let file_to_file_index = tcx
++            .sess
++            .source_map()
++            .files()
++            .iter()
++            .enumerate()
++            .map(|(index, file)| (&raw const **file, SourceFileIndex(index as u32)))
++            .collect();
++        CacheEncoder {
++            tcx,
++            encoder,
++            type_shorthands: Default::default(),
++            predicate_shorthands: Default::default(),
++            interpret_allocs: Default::default(),
++            caching_source_map_view: CachingSourceMapView::new(tcx.sess.source_map()),
++            file_to_file_index,
++            // One per session, and it has to outlive codegen.
++            hygiene_context: Box::leak(Box::new(HygieneEncodeContext::default())),
++            symbol_index_table: Default::default(),
++            query_values_index: Default::default(),
++            side_effects_index: Default::default(),
++            written: Default::default(),
++        }
++    }
++}
++
+ impl<'a, 'tcx> CacheEncoder<'a, 'tcx> {
+     #[inline]
+     fn source_file_index(&mut self, source_file: Arc<SourceFile>) -> SourceFileIndex {
+@@ -826,6 +871,9 @@ fn encode_tagged<T: Encodable<Self>, V: Encodable<Self>>(&mut self, tag: T, valu
+     }
+ 
+     pub fn encode_query_value<V: Encodable<Self>>(&mut self, index: DepNodeIndex, value: &V) {
++        if !self.written.insert(index) {
++            return;
++        }
+         let index = SerializedDepNodeIndex::from_curr_for_serialization(index);
+ 
+         self.query_values_index.push((index, AbsoluteBytePos::new(self.position())));
+diff --git a/compiler/rustc_middle/src/query/plumbing.rs b/compiler/rustc_middle/src/query/plumbing.rs
+index 2e121f0..cd7d728 100644
+--- a/compiler/rustc_middle/src/query/plumbing.rs
++++ b/compiler/rustc_middle/src/query/plumbing.rs
+@@ -13,7 +13,7 @@
+ use crate::dep_graph::{DepKind, DepNodeIndex, QuerySideEffect, SerializedDepNodeIndex};
+ use crate::ich::StableHashState;
+ use crate::queries::{ExternProviders, Providers, QueryArenas, QueryVTables, TaggedQueryKey};
+-use crate::query::on_disk_cache::OnDiskCache;
++use crate::query::on_disk_cache::{OnDiskCache, StartedCache};
+ use crate::query::{IntoQueryKey, QueryCache, QueryJob, QueryKey, QueryStackFrame};
+ use crate::ty::{self, TyCtxt};
+ 
+@@ -159,6 +159,9 @@ pub struct QuerySystem<'tcx> {
+     /// This is `None` if we are not incremental compilation mode
+     pub on_disk_cache: Option<OnDiskCache>,
+ 
++    /// The cache file for the next session, if its MIR was written before codegen.
++    pub started_cache: Lock<Option<StartedCache<'tcx>>>,
++
+     pub local_providers: Providers,
+     pub extern_providers: ExternProviders,
+ 
+diff --git a/compiler/rustc_middle/src/traits/cache.rs b/compiler/rustc_middle/src/traits/cache.rs
+index 9391764..e72179e 100644
+--- a/compiler/rustc_middle/src/traits/cache.rs
++++ b/compiler/rustc_middle/src/traits/cache.rs
+@@ -29,6 +29,10 @@ pub fn get<'tcx>(&self, key: &Key, tcx: TyCtxt<'tcx>) -> Option<Value> {
+         Some(self.hashmap.borrow().get(key)?.get(tcx))
+     }
+ 
++    pub fn clear(&self) {
++        *self.hashmap.borrow_mut() = Default::default();
++    }
++
+     pub fn insert(&self, key: Key, dep_node: DepNodeIndex, value: Value) {
+         self.hashmap.borrow_mut().insert(key, WithDepNode::new(dep_node, value));
+     }
+diff --git a/compiler/rustc_query_impl/src/incremental.rs b/compiler/rustc_query_impl/src/incremental.rs
+index 341c9f5..5edf0c6 100644
+--- a/compiler/rustc_query_impl/src/incremental.rs
++++ b/compiler/rustc_query_impl/src/incremental.rs
+@@ -25,6 +25,10 @@ pub(crate) fn encode_query_values<'tcx>(tcx: TyCtxt<'tcx>, encoder: &mut CacheEn
+     });
+ }
+ 
++pub(crate) fn encode_optimized_mir<'tcx>(tcx: TyCtxt<'tcx>, encoder: &mut CacheEncoder<'_, 'tcx>) {
++    encode_query_values_inner(tcx, &tcx.query_system.query_vtables.optimized_mir, encoder)
++}
++
+ fn encode_query_values_inner<'a, 'tcx, C, V>(
+     tcx: TyCtxt<'tcx>,
+     query: &'tcx QueryVTable<'tcx, C>,
+diff --git a/compiler/rustc_query_impl/src/lib.rs b/compiler/rustc_query_impl/src/lib.rs
+index 259810b..51e2d9c 100644
+--- a/compiler/rustc_query_impl/src/lib.rs
++++ b/compiler/rustc_query_impl/src/lib.rs
+@@ -37,6 +37,7 @@ pub fn query_system<'tcx>(
+         query_vtables: query_vtables::make_query_vtables(incremental),
+         side_effects: Default::default(),
+         on_disk_cache,
++        started_cache: Default::default(),
+         local_providers,
+         extern_providers,
+         jobs: AtomicU64::new(1),
+@@ -49,4 +50,5 @@ pub fn provide(providers: &mut rustc_middle::util::Providers) {
+         self_profile::alloc_self_profile_query_strings;
+     providers.hooks.verify_query_key_hashes = incremental::verify_query_key_hashes;
+     providers.hooks.encode_query_values = incremental::encode_query_values;
++    providers.hooks.encode_optimized_mir = incremental::encode_optimized_mir;
+ }
