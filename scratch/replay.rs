@@ -32,7 +32,7 @@ fn replay(given: &[String]) {
     let (name, jobs) = (format!("exp_jobs_{}", id()), env::var("EXP_JOBS").unwrap().parse::<i32>().unwrap());
     let n = format!("{name}\0"); assert!(!unsafe { CreateSemaphoreA(std::ptr::null(), jobs - 1, jobs - 1, n.as_ptr()) }.is_null());
     for v in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] { c.env_remove(v); }
-    for (k, v) in env::vars() { if k == "TMP" || k == "TEMP" || k.starts_with("RUSTC_MEM") { c.env(k, v); } }
+    for (k, v) in env::vars() { if k == "TMP" || k == "TEMP" || k.starts_with("RUSTC_MEM") || k.starts_with("RUSTC_PAR") || k.starts_with("MIMALLOC") { c.env(k, v); } }
     c.env("CARGO_MAKEFLAGS", format!("-j{jobs} --jobserver-fds={name} --jobserver-auth={name}"));
     c.env("RUSTC_BOOTSTRAP", "1").stderr(Stdio::piped()).stdout(Stdio::null());
     let t = Instant::now(); let mut child = c.spawn().unwrap();

@@ -1,11 +1,11 @@
 {
-	"builds": { "base": "53173819700" },
+	"builds": { "par": "53175381209", "mi": "53175381209" },
 	"rounds": 3,
 	"variants": {
 		"official": {},
-		"ours": { "rustc": "C:/c/base/bin/rustc.exe" },
-		"map": { "rustc": "C:/c/base/bin/rustc.exe", "env": { "RUSTC_MEM_MAP": "1" } },
-		"map mir": { "rustc": "C:/c/base/bin/rustc.exe", "env": { "RUSTC_MEM_MAP": "1", "RUSTC_MEM_MIR": "1" } },
-		"all": { "rustc": "C:/c/base/bin/rustc.exe", "env": { "RUSTC_MEM_MAP": "1", "RUSTC_MEM_MIR": "1", "RUSTC_MEM_ORDER": "1", "RUSTC_MEM_CHECK": "1" } }
+		"par": { "rustc": "C:/c/par/bin/rustc.exe", "env": { "RUSTC_PAR_CGU": "1" } },
+		"par memory": { "rustc": "C:/c/par/bin/rustc.exe", "env": { "RUSTC_PAR_CGU": "1", "RUSTC_MEM_MAP": "1", "RUSTC_MEM_MIR": "1", "RUSTC_MEM_ORDER": "1", "RUSTC_MEM_CHECK": "1" } },
+		"mi": { "rustc": "C:/c/mi/bin/rustc.exe", "env": { "RUSTC_PAR_CGU": "1" } },
+		"mi memory": { "rustc": "C:/c/mi/bin/rustc.exe", "env": { "RUSTC_PAR_CGU": "1", "RUSTC_MEM_MAP": "1", "RUSTC_MEM_MIR": "1", "RUSTC_MEM_ORDER": "1", "RUSTC_MEM_CHECK": "1" } }
 	}
 }
