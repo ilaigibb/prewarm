@@ -38,11 +38,12 @@ function report(file, name) {
 	const text = `${name}: ${(total / 1000).toFixed(1)} s of processor time\n\nBY FILE\n${top(libs, 12)}\n\nBY THREAD\n${top(threads, 20)}\n\nSELF\n${top(self, 120)}\n\nWITH WHAT THEY CALL\n${top(all, 400)}\n`
 	fs.writeFileSync(path.join(out, `${name}.txt`), text); console.log(text.split('WITH WHAT')[0].split('\n').slice(0, 110).join('\n'))
 }
-record('lib', 'lib')
-plain('test')
-for (let n = 1; n <= 2; n++) {
-	const s = fs.readFileSync(rust, 'utf8'); fs.writeFileSync(rust, s.replace('-> ServerStatus {\n', `-> ServerStatus {\n    std::hint::black_box(${n}u32);\n`))
-	n === 1 ? plain('test') : record('test', 'line')
+const what = process.env.EXP_WHAT
+if (what === 'lib') record('lib', 'lib')
+else {
+	plain('test')
+	const line = (n) => { const s = fs.readFileSync(rust, 'utf8'); fs.writeFileSync(rust, s.replace('-> ServerStatus {\n', `-> ServerStatus {\n    std::hint::black_box(${n}u32);\n`)) }
+	line(1); plain('test')
+	if (what === 'line') { line(2); record('test', 'line') }
+	else { fs.appendFileSync(rust, `\n#[derive(Clone, Debug, PartialEq)]\npub struct Derived1 { pub first: String }\n`); record('test', 'type') }
 }
-fs.appendFileSync(rust, `\n#[derive(Clone, Debug, PartialEq)]\npub struct Derived1 { pub first: String }\n`)
-record('test', 'type')
