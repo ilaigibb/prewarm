@@ -617,6 +617,24 @@ index d62c5c71..e654c3a3 100644
  pub mod meth;
  pub mod mir;
  pub mod mono_item;
+diff --git a/compiler/rustc_data_structures/src/jobserver.rs b/compiler/rustc_data_structures/src/jobserver.rs
+index 478fc063..62300773 100644
+--- a/compiler/rustc_data_structures/src/jobserver.rs
++++ b/compiler/rustc_data_structures/src/jobserver.rs
+@@ -70,6 +70,13 @@ pub fn client() -> Client {
+     CLIENT.get().expect("uninitialized jobserver client").clone()
+ }
+ 
++/// How many tokens nobody uses right now, up to `most`.
++pub fn unused_tokens(most: usize) -> usize {
++    let client = client();
++    let tokens: Vec<_> = (0..most).map_while(|_| client.try_acquire().ok().flatten()).collect();
++    tokens.len()
++}
++
+ struct ProxyData {
+     /// The number of tokens assigned to actively working threads,
+     /// possibly including the single permanently held token.
 diff --git a/compiler/rustc_data_structures/src/memmap.rs b/compiler/rustc_data_structures/src/memmap.rs
 index d64a5862..e88c4821 100644
 --- a/compiler/rustc_data_structures/src/memmap.rs
@@ -1007,6 +1025,59 @@ index 12f674fe..4bdfb101 100644
  /// Saves the work product index.
  pub fn save_work_product_index(
      sess: &Session,
+diff --git a/compiler/rustc_interface/src/interface.rs b/compiler/rustc_interface/src/interface.rs
+index 2737d2ca..8901395e 100644
+--- a/compiler/rustc_interface/src/interface.rs
++++ b/compiler/rustc_interface/src/interface.rs
+@@ -1,3 +1,4 @@
++use std::num::NonZero;
+ use std::path::PathBuf;
+ use std::result;
+ use std::sync::Arc;
+@@ -365,23 +366,37 @@ pub struct Config {
+     pub using_internal_features: &'static std::sync::atomic::AtomicBool,
+ }
+ 
++/// How many threads the frontend may use if the machine has nothing else to do. While other crates
++/// keep all cores busy, more threads for this one only cost time and memory.
++fn front_jobs_if_idle() -> Option<NonZero<usize>> {
++    let threads: NonZero<usize> = std::env::var("RUSTC_FRONT_JOBS").ok()?.parse().ok()?;
++    (threads.get() > 1).then_some(threads)
++}
++
+ // JUSTIFICATION: before session exists, only config
+ #[allow(rustc::bad_opt_access)]
+-pub fn run_compiler<R: Send>(config: Config, f: impl FnOnce(&Compiler) -> R + Send) -> R {
++pub fn run_compiler<R: Send>(mut config: Config, f: impl FnOnce(&Compiler) -> R + Send) -> R {
+     trace!("run_compiler");
+ 
+-    // Set parallel mode before thread pool creation, which will create `Lock`s.
+-    rustc_data_structures::sync::set_dyn_thread_safe_mode(config.opts.jobs.frontend.is_some());
+-
+     // Initialize jobserver as early as possible.
+     let early_dcx = EarlyDiagCtxt::new(config.opts.error_format);
+-    let jobs = config.opts.jobs;
+-    if let Some(limit) = jobs.frontend.max(jobs.backend).max(jobs.linker.limit()) {
++    let mut jobs = config.opts.jobs;
++    let if_idle = front_jobs_if_idle().filter(|_| jobs.frontend.is_none());
++    if let Some(limit) = jobs.frontend.max(jobs.backend).max(jobs.linker.limit()).max(if_idle) {
+         jobserver::initialize(limit.get(), |err| {
+             let note = "the build environment is likely misconfigured";
+             early_dcx.early_struct_warn(err).with_note(note).emit()
+         });
+     }
++    if let Some(threads) = if_idle
++        && jobserver::unused_tokens(threads.get() - 1) * 2 >= threads.get() - 1
++    {
++        jobs.frontend = if_idle;
++        config.opts.jobs = jobs;
++    }
++
++    // Set parallel mode before thread pool creation, which will create `Lock`s.
++    rustc_data_structures::sync::set_dyn_thread_safe_mode(jobs.frontend.is_some());
+ 
+     crate::callbacks::setup_callbacks();
+ 
 diff --git a/compiler/rustc_middle/src/arena.rs b/compiler/rustc_middle/src/arena.rs
 index 5995c048..3664d174 100644
 --- a/compiler/rustc_middle/src/arena.rs
@@ -1700,19 +1771,152 @@ index 5d7820df..b60ea7bd 100644
  
      // The set of MonoItems was created in an inherently indeterministic order because
 diff --git a/compiler/rustc_monomorphize/src/partitioning.rs b/compiler/rustc_monomorphize/src/partitioning.rs
-index 1b3e4113..14c18529 100644
+index 1b3e4113..c61f1c63 100644
 --- a/compiler/rustc_monomorphize/src/partitioning.rs
 +++ b/compiler/rustc_monomorphize/src/partitioning.rs
-@@ -100,7 +100,7 @@
+@@ -95,12 +95,15 @@
+ use std::cmp;
+ use std::collections::hash_map::Entry;
+ use std::fs::{self, File};
++use std::hash::Hash;
+ use std::io::Write;
+ use std::path::{Path, PathBuf};
  
  use rustc_data_structures::either::Either;
++use rustc_data_structures::fingerprint::Fingerprint;
  use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
 -use rustc_data_structures::sync::par_join;
++use rustc_data_structures::stable_hash::StableHasher;
 +use rustc_data_structures::sync::{is_dyn_thread_safe, par_for_each_in, par_join};
  use rustc_data_structures::unord::{UnordMap, UnordSet};
  use rustc_hir::attrs::lang_items::LangItem;
  use rustc_hir::attrs::{InlineAttr, Linkage};
-@@ -1182,6 +1182,13 @@ fn collect_and_partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitio
+@@ -119,7 +122,7 @@
+ use rustc_middle::ty::{self, InstanceKind, ShimKind, TyCtxt};
+ use rustc_middle::util::Providers;
+ use rustc_session::CodegenUnits;
+-use rustc_session::config::{DumpMonoStatsFormat, SwitchWithOptPath};
++use rustc_session::config::{DumpMonoStatsFormat, OptLevel, SwitchWithOptPath};
+ use rustc_span::Symbol;
+ use rustc_target::spec::SymbolVisibility;
+ use tracing::debug;
+@@ -216,6 +219,7 @@ fn place_mono_items<'tcx, I>(cx: &PartitioningCx<'_, 'tcx>, mono_items: I) -> Pl
+ 
+     let cgu_name_builder = &mut CodegenUnitNameBuilder::new(cx.tcx);
+     let cgu_name_cache = &mut UnordMap::default();
++    let mut homes: FxIndexMap<Symbol, Vec<MonoItem<'tcx>>> = FxIndexMap::default();
+ 
+     for mono_item in mono_items {
+         // Handle only root (GloballyShared) items directly here. Inlined (LocalCopy) items
+@@ -240,7 +244,26 @@ fn place_mono_items<'tcx, I>(cx: &PartitioningCx<'_, 'tcx>, mono_items: I) -> Pl
+             ),
+             None => fallback_cgu_name(cgu_name_builder),
+         };
++        homes.entry(cgu_name).or_default().push(mono_item);
++    }
+ 
++    let fallback = fallback_cgu_name(cgu_name_builder);
++    let items = homes.into_iter().flat_map(|(home, items)| {
++        // Splitting a module keeps LLVM from inlining between the halves, so it is not done to
++        // optimized code. The fallback CGU is not a module to begin with.
++        let may_split = is_incremental_build
++            && (home == fallback || cx.tcx.sess.opts.optimize == OptLevel::No);
++        let names = cgu_piece_names(home, if may_split { items.len() } else { 1 });
++        items.into_iter().map(move |mono_item| {
++            let piece = match names.len() {
++                1 => 0,
++                pieces => steady_hash(mono_item.symbol_name(cx.tcx).name) as usize % pieces,
++            };
++            (names[piece], mono_item)
++        })
++    });
++
++    for (cgu_name, mono_item) in items {
+         let cgu = codegen_units.entry(cgu_name).or_insert_with(|| CodegenUnit::new(cgu_name));
+ 
+         let mut can_be_internalized = true;
+@@ -313,6 +336,65 @@ fn get_reachable_inlined_items<'tcx>(
+     }
+ }
+ 
++/// With fewer CGUs than this, balancing their sizes matters more than reusing them.
++const MIN_CGUS_TO_MERGE_STEADILY: usize = 64;
++
++/// The same in every session, unlike a hash of an interned value.
++fn steady_hash(text: &str) -> u64 {
++    let mut hasher = StableHasher::new();
++    text.hash(&mut hasher);
++    hasher.finish::<Fingerprint>().to_smaller_hash().as_u64()
++}
++
++/// The names of the CGUs that share the `items` functions of one module, or only `home` if they
++/// are few. Tens of thousands of functions can end up in one, such as the drop glue of everything,
++/// and would keep a single LLVM thread busy long after the others are done.
++fn cgu_piece_names(home: Symbol, items: usize) -> Vec<Symbol> {
++    const ITEMS_PER_PIECE: usize = 1024;
++    // A power of two, so an edit rarely changes it: that moves every function of the module.
++    match (items / ITEMS_PER_PIECE).max(1).next_power_of_two() {
++        1 => vec![home],
++        pieces => (0..pieces).map(|i| Symbol::intern(&format!("{home}-{i}"))).collect(),
++    }
++}
++
++/// Merges CGUs such that an edit to one module only changes the CGU that module is in.
++///
++/// Merging by size instead would let a function that got one statement longer change the order of
++/// the small CGUs, and with it what nearly all of them are merged with. None of those can then be
++/// reused from the previous session.
++fn merge_steadily<'tcx>(
++    codegen_units: &mut Vec<CodegenUnit<'tcx>>,
++    cgu_contents: &mut UnordMap<Symbol, Vec<Symbol>>,
++    max_codegen_units: usize,
++) {
++    let buckets = max_codegen_units / 4;
++    let mut sizes: Vec<_> = codegen_units.iter().map(|cgu| cgu.size_estimate()).collect();
++    sizes.sort_unstable_by_key(|&size| cmp::Reverse(size));
++    // A power of two for the same reason: only a CGU that grows past it moves.
++    let large = (sizes[max_codegen_units - buckets] + 1).next_power_of_two();
++
++    let mut bucket_of: Vec<Option<usize>> = vec![None; buckets];
++    let mut merged: Vec<CodegenUnit<'tcx>> = Vec::with_capacity(max_codegen_units);
++    for mut cgu in codegen_units.drain(..) {
++        if cgu.size_estimate() < large {
++            let bucket = steady_hash(cgu.name().as_str()) as usize % buckets;
++            if let Some(i) = bucket_of[bucket] {
++                merged[i].items_mut().append(cgu.items_mut());
++                let mut names = cgu_contents.remove(&cgu.name()).unwrap();
++                cgu_contents.get_mut(&merged[i].name()).unwrap().append(&mut names);
++                continue;
++            }
++            bucket_of[bucket] = Some(merged.len());
++        }
++        merged.push(cgu);
++    }
++    for cgu in &mut merged {
++        cgu.compute_size_estimate();
++    }
++    *codegen_units = merged;
++}
++
+ // This function requires the CGUs to be sorted by name on input, and ensures
+ // they are sorted by name on return, for deterministic behaviour.
+ fn merge_codegen_units<'tcx>(
+@@ -343,6 +425,14 @@ fn merge_codegen_units<'tcx>(
+     // then at least one of the biggest N will have to grow. codegen_units[N-1]
+     // is the smallest of those, and so has the most room to grow.
+     let max_codegen_units = cx.tcx.sess.codegen_units().as_usize();
++
++    if cx.tcx.sess.opts.incremental.is_some()
++        && max_codegen_units >= MIN_CGUS_TO_MERGE_STEADILY
++        && codegen_units.len() > max_codegen_units
++    {
++        merge_steadily(codegen_units, &mut cgu_contents, max_codegen_units);
++    }
++
+     while codegen_units.len() > max_codegen_units {
+         // Sort small CGUs to the back.
+         codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
+@@ -1182,6 +1272,13 @@ fn collect_and_partition_mono_items(tcx: TyCtxt<'_>, (): ()) -> MonoItemPartitio
      tcx.dcx().abort_if_errors();
  
      let (codegen_units, _) = tcx.sess.time("partition_and_assert_distinct_symbols", || {
@@ -1759,23 +1963,6 @@ index 259810b5..51e2d9c1 100644
      providers.hooks.encode_query_values = incremental::encode_query_values;
 +    providers.hooks.encode_optimized_mir = incremental::encode_optimized_mir;
  }
-diff --git a/compiler/rustc_session/src/config.rs b/compiler/rustc_session/src/config.rs
-index efbffa8c..397cadbf 100644
---- a/compiler/rustc_session/src/config.rs
-+++ b/compiler/rustc_session/src/config.rs
-@@ -1731,7 +1731,11 @@ fn parse_jobs_all(
-                 check_upper_limit(frontend, opt_name);
-                 frontend
-             }
--            None => jobs.flatten(),
-+            // Lets every crate use the parallel frontend without an unstable flag.
-+            None => jobs.flatten().or_else(|| {
-+                let threads = std::env::var("RUSTC_FRONT_JOBS").ok()?.parse().ok()?;
-+                NonZero::new(threads).filter(|&threads: &NonZero<usize>| threads.get() > 1)
-+            }),
-         },
-     };
-     let backend = match matches.opt_str("jobs-backend") {
 diff --git a/compiler/rustc_traits/src/codegen.rs b/compiler/rustc_traits/src/codegen.rs
 index e03b67f8..50e0c17c 100644
 --- a/compiler/rustc_traits/src/codegen.rs
