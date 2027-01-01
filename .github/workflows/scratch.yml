@@ -1,39 +1,32 @@
-name: Scratch, real changes again
+name: Scratch, why functions are checked again
 on:
   push:
-    branches: [scratch/replay]
+    branches: [scratch/interface]
 permissions:
   contents: read
 defaults:
   run:
     shell: bash
 jobs:
-  measure:
-    runs-on: windows-latest
-    timeout-minutes: 90
+  causes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        group: [0, 1, 2, 3]
-        more: ["", "-Ccodegen-units=4096"]
+        part: [main1, main2, lints, parts]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          repository: amberitedev/code
-          ref: 9c70452172beba3a8b252f72ce8240df99201684
-          submodules: true
-          persist-credentials: false
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          path: experiment
           persist-credentials: false
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
-          node-version-file: .nvmrc
-      - run: Set-MpPreference -DisableRealtimeMonitoring $true
-        shell: pwsh
-      - run: corepack enable && rustup toolchain install && pnpm install --frozen-lockfile --filter . --filter '@amberite/contracts...' --filter '@rsfx/codegen...'
-      - run: cargo install --quiet --git https://github.com/rust-lang/measureme --tag 12.0.3 summarize
-      - run: node experiment/scratch/replay.mjs ${{ matrix.group }}
-        env:
-          MORE: ${{ matrix.more }}
+          node-version: 24
+      - name: The build of rust-lang PR 167948 that rust-lang made on 2026-12-21
+        run: |
+          mkdir -p "$RUNNER_TEMP/tc/out" && cd "$RUNNER_TEMP/tc"
+          for p in rustc rust-std cargo; do (curl -sSfL "https://ci-artifacts.rust-lang.org/rustc-builds/099e342adb55536bd409a4ad1007c7ad4cd9ffc7/$p-nightly-x86_64-unknown-linux-gnu.tar.xz" | tar xJ) & done; wait
+          for p in rustc rust-std cargo; do for c in $p-nightly-*/*/; do [ -d "$c" ] && cp -a "$c." out/; done; done
+          rustup toolchain link causes "$PWD/out" && rustc +causes -vV && cargo +causes -V
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libseccomp-dev bubblewrap > /dev/null; corepack enable; chmod +x scratch/wrap.sh; df -h / /mnt
+      - run: node scratch/causes.mjs ${{ matrix.part }}

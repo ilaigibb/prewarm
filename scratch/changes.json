@@ -1,0 +1,98 @@
+{
+ "main1": {
+  "base": "845886b922d21411f33694ef84b31c8c7866a479",
+  "changes": [
+   {
+    "what": "all of new main 1",
+    "run": "git fetch -q --depth=1 origin c291eb520fafac4481c0e5f385bf166f1599138f; git checkout -q --force FETCH_HEAD"
+   },
+   {
+    "what": "only the copal crates of new main 1",
+    "run": "git fetch -q --depth=1 origin c291eb520fafac4481c0e5f385bf166f1599138f; git checkout -q FETCH_HEAD -- packages/copal"
+   },
+   {
+    "what": "only contracts of new main 1",
+    "run": "git fetch -q --depth=1 origin c291eb520fafac4481c0e5f385bf166f1599138f; git checkout -q FETCH_HEAD -- packages/contracts"
+   },
+   {
+    "what": "only a new dependency of engine, copal-library",
+    "run": "sed -i 's#^copal-install = { path.*#&\\ncopal-library = { path = \"packages/copal/library\" }#' Cargo.toml; sed -i 's#^copal-install = { workspace = true }#&\\ncopal-library = { workspace = true }#' packages/engine/Cargo.toml"
+   },
+   {
+    "what": "only engine of new main 1, which does not compile alone",
+    "run": "git fetch -q --depth=1 origin c291eb520fafac4481c0e5f385bf166f1599138f; git checkout -q FETCH_HEAD -- packages/engine Cargo.toml Cargo.lock"
+   }
+  ]
+ },
+ "main2": {
+  "base": "c291eb520fafac4481c0e5f385bf166f1599138f",
+  "changes": [
+   {
+    "what": "all of new main 2",
+    "run": "git fetch -q --depth=1 origin 126bd6829ba5601ecf3effca22ccc553edf7d3e1; git checkout -q --force FETCH_HEAD"
+   },
+   {
+    "what": "only rsfx of new main 2",
+    "run": "git fetch -q --depth=1 origin 126bd6829ba5601ecf3effca22ccc553edf7d3e1; git checkout -q FETCH_HEAD -- packages/effect-rs"
+   },
+   {
+    "what": "only contracts of new main 2",
+    "run": "git fetch -q --depth=1 origin 126bd6829ba5601ecf3effca22ccc553edf7d3e1; git checkout -q FETCH_HEAD -- packages/contracts"
+   }
+  ]
+ },
+ "lints": {
+  "base": "126bd6829ba5601ecf3effca22ccc553edf7d3e1",
+  "changes": [
+   {
+    "what": "all of the 394-line commit",
+    "run": "git fetch -q --depth=1 origin 02b686efa6903ceab1a2bc92274f44c6b43bb1c6; git checkout -q --force FETCH_HEAD"
+   },
+   {
+    "what": "only its lib.rs of engine, an attribute for all of it",
+    "run": "git fetch -q --depth=1 origin 02b686efa6903ceab1a2bc92274f44c6b43bb1c6; git checkout -q FETCH_HEAD -- packages/engine/src/lib.rs"
+   },
+   {
+    "what": "only a comment at the top of lib.rs of engine",
+    "run": "sed -i '1i // moved' packages/engine/src/lib.rs"
+   },
+   {
+    "what": "only a comment at the end of lib.rs of engine",
+    "run": "echo '// more' >> packages/engine/src/lib.rs"
+   },
+   {
+    "what": "only a new empty module in lib.rs of engine",
+    "run": "sed -i 's#^mod error;#mod empty;\\n&#' packages/engine/src/lib.rs; echo > packages/engine/src/empty.rs"
+   },
+   {
+    "what": "only its lib.rs of copal-files",
+    "run": "git fetch -q --depth=1 origin 02b686efa6903ceab1a2bc92274f44c6b43bb1c6; git checkout -q FETCH_HEAD -- packages/copal/files/src/lib.rs"
+   }
+  ]
+ },
+ "parts": {
+  "base": "126bd6829ba5601ecf3effca22ccc553edf7d3e1",
+  "changes": [
+   {
+    "what": "contracts: a new type",
+    "run": "sed -i 's#^export const WorldType =#export const Aaa1 = Schema.Struct({ first: Schema.String })\\n&#' packages/contracts/src/engine/worlds.ts; printf '\\nrsfx::import!({ Aaa1 } from \"@amberite/contracts/engine\");\\n' >> packages/engine/src/rpc/worlds.rs"
+   },
+   {
+    "what": "contracts: only a comment at the top of a file",
+    "run": "sed -i '1i // moved' packages/contracts/src/engine/worlds.ts"
+   },
+   {
+    "what": "shared: a new type with Clone and From",
+    "run": "printf '\\n#[derive(Clone, Debug)]\\npub struct Probe { pub first: String }\\nimpl From<String> for Probe { fn from(first: String) -> Self { Self { first } } }\\n' >> packages/shared/src/lib.rs"
+   },
+   {
+    "what": "rsfx-core: a new function",
+    "run": "f=$(ls packages/effect-rs/packages/effect/core/src/lib.rs); printf '\\n/// Probe.\\npub fn probe() -> u32 { 1 }\\n' >> $f"
+   },
+   {
+    "what": "rsfx-core: a comment at the top of lib.rs",
+    "run": "sed -i '1i // moved' packages/effect-rs/packages/effect/core/src/lib.rs"
+   }
+  ]
+ }
+}
