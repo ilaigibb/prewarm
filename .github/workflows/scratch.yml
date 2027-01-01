@@ -1,12 +1,12 @@
 name: Scratch, measure faster rustc
 on:
   push:
-    branches: [scratch/fast-par]
+    branches: [scratch/fast-speed]
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: scratch-fast-par-${{ github.sha }}
+  group: scratch-fast-speed-${{ github.sha }}
 defaults:
   run:
     shell: bash
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: ['lib', 'test', 'line,type']
+        what: ['lib', 'test', 'line', 'type']
     env:
       EXP_WHAT: ${{ matrix.what }}
     steps:
@@ -49,7 +49,18 @@ jobs:
             zstd -dc /c/dl/$name/rustc.tar.zst | tar xf - -C /c/c/$name/bin
             /c/c/$name/bin/rustc -vV && ls -la /c/c/$name/bin/*.dll
           done
-      - run: node experiment/scratch/measure.mjs base
+      - name: Take the prepared engine build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Linking needs the import libraries inside the downloaded crates.
+          cargo fetch --locked -q &
+          gh run download "$(node -p "require('./experiment/scratch/plan.json').prepared")" -R "$GITHUB_REPOSITORY" -n engine-base -D C:/prepared
+          zstd -dc C:/prepared/base.tar.zst | tar xf - -C /c
+          zstd -dc C:/prepared/generated.tar.zst | tar xf -
+          cp /c/t/lib.txt /c/t/test.txt "$RUNNER_TEMP"/
+          rustc --edition=2024 -O experiment/scratch/replay.rs -o "$RUNNER_TEMP/replay.exe"
+          wait
       - run: node experiment/scratch/measure.mjs
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ !cancelled() }}
