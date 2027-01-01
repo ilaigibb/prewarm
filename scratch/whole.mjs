@@ -35,14 +35,21 @@ const notes = 'C:/rsfx'
 const clean = (name) => {
 	const target = `C:/t/${name.replaceAll(' ', '-')}`
 	fs.rmSync(target, { recursive: true, force: true })
-	if (ours) fs.cpSync(notes, `${target}/rsfx`, { recursive: true, preserveTimestamps: true })
+	if (project === 'amberite') fs.cpSync(notes, `${target}/rsfx`, { recursive: true, preserveTimestamps: true })
 }
-if (ours) {
+if (project === 'amberite') {
 	const prime = () => spawnSync('cargo', [`+${names[0]}`, 'check', '--locked', '--offline', ...p.pick], { cwd: dir, encoding: 'utf8', maxBuffer: 1e9, env: { ...process.env, CARGO_TARGET_DIR: 'C:/t/prime' } })
 	let r = prime(); for (let i = 0; i < 3 && r.status !== 0; i++) r = prime()
 	if (r.status !== 0) { console.log(r.stderr.slice(-4000)); process.exit(1) }
 	fs.cpSync('C:/t/prime/rsfx', notes, { recursive: true, preserveTimestamps: true }); fs.rmSync('C:/t/prime', { recursive: true, force: true })
 }
+// The dependencies of `engine`, built once with each compiler. The first tries only note what to generate, and fail.
+if (project === 'engine') for (const n of names) {
+	const env = { ...process.env, CARGO_TARGET_DIR: `C:/t/${n}`, ...plan.variants[n].env }
+	let r; for (let i = 0; i < 4 && r?.status !== 0; i++) r = spawnSync('cargo', [`+${n}`, 'test', '--no-run', '--locked', '--offline', ...p.pick], { cwd: dir, encoding: 'utf8', maxBuffer: 1e9, env })
+	if (r.status !== 0) { console.log(r.stderr.slice(-4000)); process.exit(1) }
+}
+const forget = (n) => must('cargo', [`+${n}`, 'clean', '-p', 'engine', '--locked', '--offline', '--target-dir', `C:/t/${n}`], dir)
 const want = (w) => process.env.EXP_WHAT.split(',').includes(w)
 const inTurns = (n) => names.map((_, i) => names[(i + n) % names.length])
 for (let round = 1; round <= (p.rounds ?? plan.rounds); round++) {
@@ -58,9 +65,8 @@ for (let round = 1; round <= (p.rounds ?? plan.rounds); round++) {
 	if (want('engine')) {
 		const test = ['test', '--no-run'], lib = 'packages/engine/src/lib.rs', worlds = 'packages/engine/src/rpc/worlds.rs'
 		const change = (file, what, text) => { fs.appendFileSync(path.join(dir, file), text); for (const n of inTurns(round)) run(n, what, round, test) }
-		if (round === 1) for (const n of names) { clean(n); run(n, 'with dependencies', round, test) }
 		for (const n of inTurns(round)) {
-			must('cargo', [`+${n}`, 'clean', '-p', 'engine', '--locked', '--offline', '--target-dir', `C:/t/${n}`], dir)
+			forget(n)
 			run(n, 'whole crate', round, test)
 		}
 		for (let k = 0; k < 2; k++) change(worlds, 'new function', `\nfn probe_${round}_${k}() -> usize { ${round * 10 + k} }\n#[test]\nfn probe_test_${round}_${k}() { assert!(probe_${round}_${k}() > 0); }\n`)
@@ -71,7 +77,7 @@ for (let round = 1; round <= (p.rounds ?? plan.rounds); round++) {
 	if (want('passes')) {
 		const worlds = 'packages/engine/src/rpc/worlds.rs'
 		const all = (what) => { for (const n of inTurns(round)) run(n, what, round, ['rustc', '--profile', 'test'], ['--', '-Ztime-passes'], true) }
-		for (const n of names) if (round > 1) must('cargo', [`+${n}`, 'clean', '-p', 'engine', '--locked', '--offline', '--target-dir', `C:/t/${n}`], dir); else clean(n)
+		for (const n of names) forget(n)
 		all('whole-crate')
 		fs.appendFileSync(path.join(dir, worlds), `\nfn probe_${round}() -> usize { ${round} }\n#[test]\nfn probe_test_${round}() { assert!(probe_${round}() > 0); }\n`); all('new-function')
 		fs.appendFileSync(path.join(dir, worlds), `\n#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]\npub struct Probe${round} { pub a: Option<String>, pub b: Vec<u32> }\n`); all('new-type')
