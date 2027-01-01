@@ -1,0 +1,81 @@
+name: Scratch, our own rustc
+on:
+  push:
+    branches: [scratch/rustc-build]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: scratch-rustc-build
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: Set-MpPreference -DisableRealtimeMonitoring $true
+        shell: pwsh
+      - name: Get rustc 1.99.1 and the official optimisation profile
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          git clone -q --depth 1 --branch 1.99.1 https://github.com/rust-lang/rust C:/r &
+          rustup toolchain install 1.99.1 --profile minimal -c rustfmt &
+          mkdir -p C:/pgo && curl -sSf https://static.rust-lang.org/dist/reproducible-artifacts-1.99.1-x86_64-pc-windows-msvc.tar.xz -o C:/pgo/a.tar.xz && (cd C:/pgo && tar xJf a.tar.xz --strip-components=2)
+          wait
+          ls -la C:/pgo
+          cd C:/r
+          # Old times, so a build folder from an earlier run is still good for files nobody patched.
+          git ls-files -z | xargs -0 touch -d 2020-01-01
+          for p in "$GITHUB_WORKSPACE"/scratch/patches/*.diff; do [ -f "$p" ] && git apply --verbose "$p"; done
+          git diff --stat
+          sys=$(cygpath -m "$(rustc +1.99.1 --print sysroot)")
+          # No build.description: it changes the function names, and then the profile fits nothing.
+          cat > bootstrap.toml <<T
+          change-id = "ignore"
+          [llvm]
+          download-ci-llvm = true
+          [build]
+          docs = false
+          rustc = "$sys/bin/rustc.exe"
+          cargo = "$sys/bin/cargo.exe"
+          rustfmt = "$sys/bin/rustfmt.exe"
+          local-rebuild = true
+          print-step-timings = true
+          [rust]
+          channel = "stable"
+          codegen-units = 1
+          codegen-backends = ["llvm"]
+          debug = false
+          debuginfo-level = 0
+          incremental = false
+          [pgo.rustc]
+          use = "C:/pgo/rustc-pgo.profdata"
+          T
+          cat bootstrap.toml
+      - name: Build it
+        run: cd C:/r && env -u GITHUB_ACTIONS -u CI python x.py build compiler --stage 1
+      - name: Keep the compiler and the build folder
+        run: |
+          cd C:/r/build/x86_64-pc-windows-msvc && ls && ls -la stage1/bin && df -h C:
+          mkdir C:/out && cp stage1/bin/rustc.exe stage1/bin/*.dll C:/out/
+          tar -C C:/out -cf - . | zstd -3 -T0 > C:/rustc.tar.zst
+          cd C:/r && du -sh build && tar --format=posix --exclude='ci-llvm' -cf - build | zstd -3 -T0 > C:/build.tar.zst; ls -la C:/*.zst
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rustc
+          path: C:/rustc.tar.zst
+          compression-level: 0
+          retention-days: 30
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: build-folder
+          path: C:/build.tar.zst
+          compression-level: 0
+          retention-days: 7
