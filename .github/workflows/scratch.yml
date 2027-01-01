@@ -19,10 +19,6 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - { project: ripgrep, what: 'check,build' }
-          - { project: ripgrep, what: 'release' }
-          - { project: rust-analyzer, what: 'check' }
-          - { project: rust-analyzer, what: 'build' }
           - { project: amberite, what: 'check' }
           - { project: amberite, what: 'build' }
     env:

@@ -28,7 +28,19 @@ const run = (name, what, round, args) => {
 	results.push({ project, name, what, round, ...m })
 	console.log(`${what}, round ${round}, ${name}: ${m.total} s, ${m.cpu} s of CPU (${m.kernel} in Windows), ${m.ram} GB of RAM, ${m.commit} GB committed${m.ok ? '' : ' FAILED'}`)
 }
-const clean = (name) => fs.rmSync(`C:/t/${name.replaceAll(' ', '-')}`, { recursive: true, force: true })
+// Amberite's first build into an empty target folder only notes what to generate, and fails. Its notes are kept.
+const notes = 'C:/rsfx'
+const clean = (name) => {
+	const target = `C:/t/${name.replaceAll(' ', '-')}`
+	fs.rmSync(target, { recursive: true, force: true })
+	if (project === 'amberite') fs.cpSync(notes, `${target}/rsfx`, { recursive: true, preserveTimestamps: true })
+}
+if (project === 'amberite') {
+	const prime = () => spawnSync('cargo', ['+1.99.1', 'check', '--locked', '--offline', ...p.pick], { cwd: dir, encoding: 'utf8', maxBuffer: 1e9, env: { ...process.env, CARGO_TARGET_DIR: 'C:/t/prime' } })
+	let r = prime(); for (let i = 0; i < 3 && r.status !== 0; i++) r = prime()
+	if (r.status !== 0) { console.log(r.stderr.slice(-4000)); process.exit(1) }
+	fs.cpSync('C:/t/prime/rsfx', notes, { recursive: true, preserveTimestamps: true }); fs.rmSync('C:/t/prime', { recursive: true, force: true })
+}
 const want = (w) => process.env.EXP_WHAT.split(',').includes(w)
 const inTurns = (n) => names.map((_, i) => names[(i + n) % names.length])
 for (let round = 1; round <= (p.rounds ?? plan.rounds); round++) {
