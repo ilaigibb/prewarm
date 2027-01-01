@@ -54,7 +54,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh run download "$(node -p "require('./experiment/scratch/plan.json').prepared")" -R "$GITHUB_REPOSITORY" -n engine-base -D C:/prepared
-          zstd -dc C:/prepared/base.tar.zst | tar xf - -C C:/
+          zstd -dc C:/prepared/base.tar.zst | tar xf - -C /c
           zstd -dc C:/prepared/generated.tar.zst | tar xf -
           cp /c/t/lib.txt /c/t/test.txt "$RUNNER_TEMP"/
           rustc --edition=2024 -O experiment/scratch/replay.rs -o "$RUNNER_TEMP/replay.exe"
