@@ -292,8 +292,9 @@ fn start(checkout: &Checkout, rust: &Rust, target: &Path) -> Result<Started> {
         let source = sources.swap_remove(at);
         // It may be gone, when a copy failed after moving it away.
         let replaces = own.as_ref().filter(|_| debug.exists());
+        // One that leaves less to compile can still lack what is ready here, where the next has it.
         if replaces.is_some_and(|own| !new.worth_replacing(&debug, own, &source)) {
-            return Ok(if any_busy { Started::KeptForNow } else { Started::Kept });
+            continue;
         }
         // It may have started since they were ranked.
         let busy = source.busy || is_busy(&source.target.join("debug"));
@@ -351,7 +352,11 @@ fn start(checkout: &Checkout, rust: &Rust, target: &Path) -> Result<Started> {
             return Ok(Started::KeptForNow);
         }
     }
-    if debug.exists() { Ok(Started::Kept) } else { Err("there is none".into()) }
+    match debug.exists() {
+        true if any_busy => Ok(Started::KeptForNow),
+        true => Ok(Started::Kept),
+        false => Err("there is none".into()),
+    }
 }
 
 impl New<'_> {
